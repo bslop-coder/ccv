@@ -63,6 +63,10 @@ static uint32_t select_matmul_k_split(const uint32_t M, const uint32_t K) noexce
     return 1;
   if (K <= direct_k_limit * 2 && (K % 2) == 0)
     return 2;
+  if (K <= direct_k_limit * 4 && (K % 4) == 0)
+    return 4;
+  if (K <= direct_k_limit * 8 && (K % 8) == 0)
+    return 8;
   if ((K % 4) == 0)
     return 4;
   if ((K % 2) == 0)
@@ -252,6 +256,10 @@ struct CachedSurface {
   CVPixelBufferRef pixel_buffer;
   IOSurfaceRef surface;
   mtl_buffer_t* buffer;
+  MLMultiArray* multi_array;
+  MLFeatureValue* feature_value;
+  NSString* cached_output_name;
+  MLPredictionOptions* output_options;
   uint64_t last_used;
 };
 
@@ -281,6 +289,9 @@ struct SharedScratch {
   mtl_buffer_t* weight_surface_buffer = nullptr;
   mtl_buffer_t* output_surface_buffer = nullptr;
   mtl_buffer_t* activation_scales = nullptr;
+  CachedSurface* activation_entry = nullptr;
+  CachedSurface* weight_entry = nullptr;
+  CachedSurface* output_entry = nullptr;
 };
 
 struct FastFence {
@@ -294,12 +305,24 @@ static void destroy_cached_surface(CachedSurface* const entry)
 {
   if (!entry)
     return;
+  if (entry->output_options)
+    [entry->output_options release];
+  if (entry->cached_output_name)
+    [entry->cached_output_name release];
+  if (entry->feature_value)
+    [entry->feature_value release];
+  if (entry->multi_array)
+    [entry->multi_array release];
   if (entry->pixel_buffer)
     CFRelease(entry->pixel_buffer);
   if (entry->surface)
     CFRelease(entry->surface);
   if (entry->buffer)
     entry->buffer->release();
+  entry->output_options = nil;
+  entry->cached_output_name = nil;
+  entry->feature_value = nil;
+  entry->multi_array = nil;
   entry->pixel_buffer = nullptr;
   entry->surface = nullptr;
   entry->buffer = nullptr;
@@ -340,6 +363,9 @@ static void destroy_shared_scratch(SharedScratch* const scratch)
   scratch->weight_surface_buffer = nullptr;
   scratch->output_surface_buffer = nullptr;
   scratch->activation_scales = nullptr;
+  scratch->activation_entry = nullptr;
+  scratch->weight_entry = nullptr;
+  scratch->output_entry = nullptr;
 }
 
 static void destroy_fast_fence(FastFence* const fence)
@@ -524,6 +550,18 @@ static CachedSurface* find_or_create_cached_surface(
     destroy_cached_surface(replacement.get());
     return nullptr;
   }
+  @autoreleasepool {
+    MLMultiArray* const ma = create_multiarray_with_pixel_buffer(
+        replacement->pixel_buffer, make_shape(1, 1, requested_height, width), error_out);
+    if (!ma) {
+      if (error_out && error_out->empty())
+        *error_out = "failed to create cached CoreML multiarray wrapper";
+      destroy_cached_surface(replacement.get());
+      return nullptr;
+    }
+    replacement->multi_array = [ma retain];
+    replacement->feature_value = [[MLFeatureValue featureValueWithMultiArray:ma] retain];
+  }
 
   cache->total_alloc_bytes += replacement->alloc_bytes;
   cache->entries.emplace_back(std::move(replacement));
@@ -669,12 +707,25 @@ static NSString* generate_dynamic_i8_two_input_matmul_scaled_mil(
       [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> xh%u = dequantize(input = xq%u, scale = dq_scale)[name = string(\"xh%u\")];\n", split_K, padded_M, i, i, i];
       [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> mm%u = matmul(transpose_x = mm_transpose_x_0, transpose_y = mm_transpose_y_0, x = wh%u, y = xh%u)[name = string(\"mm%u\")];\n", N, padded_M, i, i, i, i];
     }
-    if (k_split == 2) {
-      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> mm = add(x = mm0, y = mm1)[name = string(\"mm\")];\n", N, padded_M];
-    } else {
-      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> sum01 = add(x = mm0, y = mm1)[name = string(\"sum01\")];\n", N, padded_M];
-      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> sum23 = add(x = mm2, y = mm3)[name = string(\"sum23\")];\n", N, padded_M];
-      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> mm = add(x = sum01, y = sum23)[name = string(\"mm\")];\n", N, padded_M];
+    std::vector<NSString*> terms;
+    terms.reserve(k_split);
+    for (uint32_t i = 0; i < k_split; ++i)
+      terms.push_back([NSString stringWithFormat:@"mm%u", i]);
+    uint32_t sum_idx = 0;
+    while (terms.size() > 1) {
+      std::vector<NSString*> next_terms;
+      next_terms.reserve((terms.size() + 1) / 2);
+      for (size_t i = 0; i < terms.size(); i += 2) {
+        if (i + 1 < terms.size()) {
+          const bool is_final = (terms.size() == 2);
+          NSString* const out_name = is_final ? @"mm" : [NSString stringWithFormat:@"sum%u", sum_idx++];
+          [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> %@ = add(x = %@, y = %@)[name = string(\"%@\")];\n", N, padded_M, out_name, terms[i], terms[i + 1], out_name];
+          next_terms.push_back(out_name);
+        } else {
+          next_terms.push_back(terms[i]);
+        }
+      }
+      terms = std::move(next_terms);
     }
   }
   [mil appendString:@"    } -> (mm);\n}\n"];
@@ -1021,6 +1072,9 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
   scratch.activation_surface_buffer = activation_surface_entry ? activation_surface_entry->buffer : nullptr;
   scratch.weight_surface_buffer = weight_surface_entry ? weight_surface_entry->buffer : nullptr;
   scratch.output_surface_buffer = output_surface_entry ? output_surface_entry->buffer : nullptr;
+  scratch.activation_entry = activation_surface_entry;
+  scratch.weight_entry = weight_surface_entry;
+  scratch.output_entry = output_surface_entry;
   if (!scratch.activation_scales || scratch.activation_scale_capacity_bytes < activation_scale_bytes) {
     if (scratch.activation_scales) {
       scratch.activation_scales->release();
@@ -1147,25 +1201,23 @@ int ccv_nnc_mfa_ane_rowwise_coreml_evaluate(
       set_error(error_out, error_out_size, error);
       return 0;
     }
-    NSArray<NSNumber*>* const activation_shape = make_shape(1, 1, program->K, cache->scratch.M);
-    NSArray<NSNumber*>* const weight_shape = make_shape(1, 1, program->N, program->K);
-    NSArray<NSNumber*>* const output_shape = make_shape(1, 1, program->N, cache->scratch.M);
-    MLMultiArray* const activation_array =
-        cache->scratch.activation_pixel_buffer ? create_multiarray_with_pixel_buffer(cache->scratch.activation_pixel_buffer, activation_shape, &error) : nil;
-    MLMultiArray* const weight_array =
-        cache->scratch.weight_pixel_buffer ? create_multiarray_with_pixel_buffer(cache->scratch.weight_pixel_buffer, weight_shape, &error) : nil;
-    MLMultiArray* const output_array =
-        cache->scratch.output_pixel_buffer ? create_multiarray_with_pixel_buffer(cache->scratch.output_pixel_buffer, output_shape, &error) : nil;
-    if (!activation_array || !weight_array || !output_array) {
-      if (error.empty())
-        error = "failed to create CoreML multiarray wrappers from IOSurface";
+    CachedSurface* const act_entry = cache->scratch.activation_entry;
+    CachedSurface* const w_entry = cache->scratch.weight_entry;
+    CachedSurface* const out_entry = cache->scratch.output_entry;
+    MLMultiArray* const activation_array = act_entry ? act_entry->multi_array : nil;
+    MLMultiArray* const weight_array = w_entry ? w_entry->multi_array : nil;
+    MLMultiArray* const output_array = out_entry ? out_entry->multi_array : nil;
+    MLFeatureValue* const x_val = act_entry ? act_entry->feature_value : nil;
+    MLFeatureValue* const w_val = w_entry ? w_entry->feature_value : nil;
+    if (!activation_array || !weight_array || !output_array || !x_val || !w_val) {
+      error = "CoreML cached multiarray wrappers are missing";
       set_error(error_out, error_out_size, error);
       return 0;
     }
     NSError* ns_error = nil;
     NSDictionary* const inputs = @{
-      x_name : [MLFeatureValue featureValueWithMultiArray:activation_array],
-      w_name : [MLFeatureValue featureValueWithMultiArray:weight_array],
+      x_name : x_val,
+      w_name : w_val,
     };
     MLDictionaryFeatureProvider* const input_provider =
         [[MLDictionaryFeatureProvider alloc] initWithDictionary:inputs error:&ns_error];
@@ -1174,21 +1226,30 @@ int ccv_nnc_mfa_ane_rowwise_coreml_evaluate(
       set_error(error_out, error_out_size, error);
       return 0;
     }
-    MLPredictionOptions* const opts = [[MLPredictionOptions alloc] init];
-    if (output_backing_key_supported()) {
-      @try {
-        [opts setOutputBackings:@{y_name : output_array}];
-      } @catch (NSException* exception) {
-        [input_provider release];
-        [opts release];
-        error = exception.reason ? std::string(exception.reason.UTF8String) : "setOutputBackings failed";
-        set_error(error_out, error_out_size, error);
-        return 0;
+    MLPredictionOptions* opts = out_entry->output_options;
+    if (!opts || (output_backing_key_supported() && (!out_entry->cached_output_name || ![out_entry->cached_output_name isEqualToString:y_name]))) {
+      MLPredictionOptions* const created_opts = [[MLPredictionOptions alloc] init];
+      if (output_backing_key_supported()) {
+        @try {
+          [created_opts setOutputBackings:@{y_name : output_array}];
+        } @catch (NSException* exception) {
+          [input_provider release];
+          [created_opts release];
+          error = exception.reason ? std::string(exception.reason.UTF8String) : "setOutputBackings failed";
+          set_error(error_out, error_out_size, error);
+          return 0;
+        }
       }
+      if (out_entry->output_options)
+        [out_entry->output_options release];
+      if (out_entry->cached_output_name)
+        [out_entry->cached_output_name release];
+      out_entry->output_options = created_opts;
+      out_entry->cached_output_name = [y_name copy];
+      opts = created_opts;
     }
     id<MLFeatureProvider> const output_provider = [model predictionFromFeatures:input_provider options:opts error:&ns_error];
     [input_provider release];
-    [opts release];
     if (!output_provider) {
       error = "CoreML evaluate failed: " + describe_nserror(ns_error);
       set_error(error_out, error_out_size, error);
