@@ -796,21 +796,6 @@ id<MTLBuffer> mpgetbuffer(const ccv_nnc_tensor_t* const tensor)
                 const int fd = _ccv_nnc_mps_cached_open_rdonly(path, &should_close);
                 if (fd < 0)
                         return nil;
-                static os_unfair_lock cache_lock = OS_UNFAIR_LOCK_INIT;
-                static ccv_nnc_mps_file_buffer_cache_entry_t lru[4] = {};
-                static uint64_t lru_clock = 0;
-                if (!should_close) {
-                        os_unfair_lock_lock(&cache_lock);
-                        for (int i = 0; i < 4; i++) {
-                                if (lru[i].buffer && lru[i].fd == fd && lru[i].offset == offset && lru[i].size == size) {
-                                        lru[i].stamp = ++lru_clock;
-                                        id<MTLBuffer> cached = [[lru[i].buffer retain] autorelease];
-                                        os_unfair_lock_unlock(&cache_lock);
-                                        return cached;
-                                }
-                        }
-                        os_unfair_lock_unlock(&cache_lock);
-                }
                 int was_prefetched = 0;
                 if (!should_close)
                         _ccv_nnc_mps_record_and_prefetch(fd, offset, size, &was_prefetched);
@@ -821,45 +806,22 @@ id<MTLBuffer> mpgetbuffer(const ccv_nnc_tensor_t* const tensor)
                         return nil;
                 unsigned char* const aligned_ptr = (unsigned char*)((uintptr_t)bufptr & -vm_page_size);
                 assert(aligned_ptr == bufptr);
-                madvise(bufptr, size, was_prefetched ? MADV_SEQUENTIAL : (MADV_SEQUENTIAL | MADV_WILLNEED));
-                id<MTLBuffer> created = nil;
+                madvise(bufptr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
                 if (ccv_nnc_flags() & CCV_NNC_DISABLE_MMAP_MTL_BUFFER)
                 {
 #ifdef __x86_64__
-                        created = [ccv_nnc_default_device() newBufferWithBytes:bufptr length:size options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModePrivate];
+                        obj = [[ccv_nnc_default_device() newBufferWithBytes:bufptr length:size options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModePrivate] autorelease];
 #else
-                        created = [ccv_nnc_default_device() newBufferWithBytes:bufptr length:size options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
+                        obj = [[ccv_nnc_default_device() newBufferWithBytes:bufptr length:size options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared] autorelease];
 #endif
                         munmap(bufptr, size);
                 } else {
-                        created = [ccv_nnc_default_device() newBufferWithBytesNoCopy:bufptr length:size options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared deallocator:^(void *ptr, NSUInteger len) {
+                        obj = [[ccv_nnc_default_device() newBufferWithBytesNoCopy:bufptr length:size options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared deallocator:^(void *ptr, NSUInteger len) {
                                 munmap(ptr, len);
-                        }];
-                        if (!created)
+                        }] autorelease];
+                        if (!obj)
                                 munmap(bufptr, size);
                 }
-                if (!created)
-                        return nil;
-                if (!should_close && size <= 128 * 1024 * 1024) {
-                        os_unfair_lock_lock(&cache_lock);
-                        int victim = 0;
-                        uint64_t oldest = UINT64_MAX;
-                        for (int i = 0; i < 4; i++) {
-                                if (!lru[i].buffer) {
-                                        victim = i;
-                                        break;
-                                }
-                                if (lru[i].stamp < oldest) {
-                                        oldest = lru[i].stamp;
-                                        victim = i;
-                                }
-                        }
-                        if (lru[victim].buffer)
-                                [lru[victim].buffer release];
-                        lru[victim] = (ccv_nnc_mps_file_buffer_cache_entry_t){ fd, offset, size, [created retain], ++lru_clock };
-                        os_unfair_lock_unlock(&cache_lock);
-                }
-                obj = [created autorelease];
         }
         return (id<MTLBuffer>)obj;
 }

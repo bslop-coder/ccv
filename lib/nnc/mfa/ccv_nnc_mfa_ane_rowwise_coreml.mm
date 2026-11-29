@@ -63,10 +63,6 @@ static uint32_t select_matmul_k_split(const uint32_t M, const uint32_t K) noexce
     return 1;
   if (K <= direct_k_limit * 2 && (K % 2) == 0)
     return 2;
-  if (K <= direct_k_limit * 4 && (K % 4) == 0)
-    return 4;
-  if (K <= direct_k_limit * 8 && (K % 8) == 0)
-    return 8;
   if ((K % 4) == 0)
     return 4;
   if ((K % 2) == 0)
