@@ -575,7 +575,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				ccv_nnc_mfa_dequantize_8i_rowwise_x_params_t w_decode_params = _ccv_nnc_8i_rowwise_x_decode_params(mtl_data_type, w_8i_rowwise_x_format, w_8i_rowwise_rows, w_8i_rowwise_cols);
 				ccv_nnc_mfa_prepare_dequantize_8i_rowwise_x(context, w_decode_params);
 				mtl_command_batch_t* command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
-				_ccv_nnc_mfa_encode_8i_rowwise_x_decode(context, w_decode_params, command_batch, mpgetbuffer((ccv_nnc_tensor_t*)w), w->dataof, scratch, scratch_offset);
+				_ccv_nnc_mfa_encode_8i_rowwise_x_decode(context, w_decode_params, command_batch, w_data, w->dataof, scratch, scratch_offset);
 				ccv_nnc_stream_context_finish_command_batch(stream_context, command_batch);
 				w_data = scratch;
 				w_dataof = scratch_offset;
@@ -627,7 +627,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				ccv_nnc_mfa_dequantize_8i_rowwise_x_params_t w_decode_params = _ccv_nnc_8i_rowwise_x_decode_params(mtl_data_type, w_8i_rowwise_x_format, w_8i_rowwise_rows, w_8i_rowwise_cols);
 				ccv_nnc_mfa_prepare_dequantize_8i_rowwise_x(context, w_decode_params);
 				mtl_command_batch_t* command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
-				_ccv_nnc_mfa_encode_8i_rowwise_x_decode(context, w_decode_params, command_batch, mpgetbuffer((ccv_nnc_tensor_t*)w), w->dataof, scratch, scratch_offset);
+				_ccv_nnc_mfa_encode_8i_rowwise_x_decode(context, w_decode_params, command_batch, w_data, w->dataof, scratch, scratch_offset);
 				ccv_nnc_stream_context_finish_command_batch(stream_context, command_batch);
 				w_data = scratch;
 				w_dataof = scratch_offset;
@@ -691,7 +691,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			}
 			mtl_command_batch_t* command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
 			if (w_8i_rowwise_x_format)
-				_ccv_nnc_mfa_encode_8i_rowwise_x_decode(context, w_decode_params, command_batch, mpgetbuffer((ccv_nnc_tensor_t*)w), w->dataof, scratch, scratch_offset);
+				_ccv_nnc_mfa_encode_8i_rowwise_x_decode(context, w_decode_params, command_batch, w_data, w->dataof, scratch, scratch_offset);
 			mtl_buffer_t* bias_buffer = NULL;
 			if (bias)
 				bias_buffer = mpgetbuffer((ccv_nnc_tensor_t*)bias);
