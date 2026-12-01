@@ -2,6 +2,10 @@
 #include "ccv_nnc_mfa_ane_rowwise_internal.hpp"
 #include "ccv_nnc_mfa_ane_rowwise_gemm.hpp"
 #include "ccv_nnc_mfa_ane_rowwise_coreml.hpp"
+extern "C" {
+void ccv_nnc_mps_consume_file_prof(uint64_t* ns_out, uint64_t* calls_out, uint64_t* bytes_out);
+uint64_t ccv_nnc_flags(void);
+}
 #include "ccv_nnc_mfa_error.hpp"
 
 #include "kernels/ANERowwiseTransformDescriptor.hpp"
@@ -1135,6 +1139,7 @@ static int run_int8_matmul_split_gemm(
     };
     // The tile's ANE rows follow its GPU rows.
     PipelineValue<ANERowwiseTransformKernel>* const transform_pipeline = find_transform_pipeline(context, ane_params, gpu_m, gpu_m);
+    const auto _pt0 = std::chrono::steady_clock::now();
     const uint32_t fence = ccv_nnc_mfa_ane_rowwise_fast_fence_next_value(cache, kHybridPrepFenceIndex);
     if (!run_quantize_activation(cache, transform_pipeline, program, tensors[0], gpu_offsets[0], tensors[1], tensor_offsets[1], stream_context, &error, fence)) {
       ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
@@ -1142,19 +1147,53 @@ static int run_int8_matmul_split_gemm(
       return tile ? -1 : 0;
     }
     ccv_nnc_stream_context_commit(stream_context);
+    const auto _pt1 = std::chrono::steady_clock::now();
     bool ok = ccv_nnc_mfa_ane_rowwise_fast_fence_cpu_wait(cache, kHybridPrepFenceIndex, fence, error_buffer, sizeof(error_buffer));
+    const auto _pt2 = std::chrono::steady_clock::now();
     if (ok) {
       mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
       ccv_nnc_mfa_encode_scaled_gemm(context, int8_matmul_split_gpu_params(params, gpu_m), command_batch, gpu_tensors, gpu_offsets);
       ok = ccv_nnc_mfa_ane_rowwise_finish_command_batch_async(stream_context, command_batch, error_buffer, sizeof(error_buffer));
       ccv_nnc_stream_context_commit(stream_context);
     }
-    ok = ok &&
-        evaluate_program(cache, program, &error) &&
-        run_dequantize_output(cache, transform_pipeline, program,
+    const auto _pt3 = std::chrono::steady_clock::now();
+    ok = ok && evaluate_program(cache, program, &error);
+    const auto _pt4 = std::chrono::steady_clock::now();
+    ok = ok && run_dequantize_output(cache, transform_pipeline, program,
             ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_scales_buffer(cache), 0,
             tensors[1], weight_scale_offset, nullptr, 0,
             tensors[2], gpu_offsets[2], 0, stream_context, &error);
+    const auto _pt5 = std::chrono::steady_clock::now();
+#if CCV_METAL_LOGGING_ENABLE
+    if (METAL_LOG_LEVEL(context) >= 1) {
+      static std::mutex prof_mtx;
+      static double q_ms = 0, w_ms = 0, g_ms = 0, a_ms = 0, d_ms = 0;
+      static uint64_t calls = 0, batch_id = 0;
+      static auto batch_start = std::chrono::steady_clock::now();
+      std::lock_guard<std::mutex> lk(prof_mtx);
+      q_ms += std::chrono::duration<double, std::milli>(_pt1 - _pt0).count();
+      w_ms += std::chrono::duration<double, std::milli>(_pt2 - _pt1).count();
+      g_ms += std::chrono::duration<double, std::milli>(_pt3 - _pt2).count();
+      a_ms += std::chrono::duration<double, std::milli>(_pt4 - _pt3).count();
+      d_ms += std::chrono::duration<double, std::milli>(_pt5 - _pt4).count();
+      calls++;
+      if (calls >= 168) {
+        uint64_t f_ns = 0, f_calls = 0, f_bytes = 0;
+        ccv_nnc_mps_consume_file_prof(&f_ns, &f_calls, &f_bytes);
+        const double wall_ms = std::chrono::duration<double, std::milli>(_pt5 - batch_start).count();
+        char pmsg[320];
+        std::snprintf(pmsg, sizeof(pmsg),
+            "STEP #%llu (flags=0x%llx): wall=%.0fms | mmap=%.0fms(%llu,%.1fGB) quant=%.0fms fence_wait=%.0fms gpu_sub=%.0fms ane_eval=%.0fms deq=%.0fms",
+            (unsigned long long)++batch_id, (unsigned long long)ccv_nnc_flags(), wall_ms,
+            f_ns * 1e-6, (unsigned long long)f_calls, f_bytes / 1e9,
+            q_ms, w_ms, g_ms, a_ms, d_ms);
+        ccv_nnc_mfa_log_message(pmsg);
+        q_ms = w_ms = g_ms = a_ms = d_ms = 0;
+        calls = 0;
+        batch_start = _pt5;
+      }
+    }
+#endif
     if (!ok) {
       ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
       log_ane_rowwise_error(context, error.empty() ? bridge_error(error_buffer) : error);

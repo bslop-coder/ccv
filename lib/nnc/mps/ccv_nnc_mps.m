@@ -17,6 +17,7 @@
 #import <sys/stat.h>
 #import <sys/utsname.h>
 #import <sys/mman.h>
+#import <QuartzCore/QuartzCore.h>
 #import <mach/vm_page_size.h>
 
 id<MTLDevice> ccv_nnc_default_device(void)
@@ -675,6 +676,23 @@ typedef struct {
         size_t size;
 } ccv_nnc_mps_prefetch_item_t;
 
+static uint64_t _ccv_nnc_mps_file_ns = 0;
+static uint64_t _ccv_nnc_mps_file_calls = 0;
+static uint64_t _ccv_nnc_mps_file_bytes = 0;
+static os_unfair_lock _ccv_nnc_mps_prof_lock = OS_UNFAIR_LOCK_INIT;
+
+void ccv_nnc_mps_consume_file_prof(uint64_t* ns_out, uint64_t* calls_out, uint64_t* bytes_out)
+{
+        os_unfair_lock_lock(&_ccv_nnc_mps_prof_lock);
+        if (ns_out) *ns_out = _ccv_nnc_mps_file_ns;
+        if (calls_out) *calls_out = _ccv_nnc_mps_file_calls;
+        if (bytes_out) *bytes_out = _ccv_nnc_mps_file_bytes;
+        _ccv_nnc_mps_file_ns = 0;
+        _ccv_nnc_mps_file_calls = 0;
+        _ccv_nnc_mps_file_bytes = 0;
+        os_unfair_lock_unlock(&_ccv_nnc_mps_prof_lock);
+}
+
 static int _ccv_nnc_mps_cached_open_rdonly(const char* const path, int* const should_close_out)
 {
         static os_unfair_lock fd_lock = OS_UNFAIR_LOCK_INIT;
@@ -789,6 +807,7 @@ id<MTLBuffer> mpgetbuffer(const ccv_nnc_tensor_t* const tensor)
         if ([obj isKindOfClass:[MTLFileBackedBuffer class]])
         {
                 MTLFileBackedBuffer* fileBackedBuffer = (MTLFileBackedBuffer*)obj;
+                const CFTimeInterval _prof_t0 = CACurrentMediaTime();
                 const char* const path = fileBackedBuffer.path.UTF8String;
                 const size_t size = fileBackedBuffer.size;
                 const off_t offset = (off_t)fileBackedBuffer.offset;
@@ -822,6 +841,12 @@ id<MTLBuffer> mpgetbuffer(const ccv_nnc_tensor_t* const tensor)
                         if (!obj)
                                 munmap(bufptr, size);
                 }
+                const uint64_t _prof_ns = (uint64_t)((CACurrentMediaTime() - _prof_t0) * 1e9);
+                os_unfair_lock_lock(&_ccv_nnc_mps_prof_lock);
+                _ccv_nnc_mps_file_ns += _prof_ns;
+                _ccv_nnc_mps_file_calls += 1;
+                _ccv_nnc_mps_file_bytes += size;
+                os_unfair_lock_unlock(&_ccv_nnc_mps_prof_lock);
         }
         return (id<MTLBuffer>)obj;
 }
