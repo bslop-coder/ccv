@@ -1268,16 +1268,19 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
   }
   const size_t weight_scale_offset = tensor_offsets[1] + rowwise_8i_scale_offset(params.N, params.K);
   const size_t bias_offset = params.fused_bias ? tensor_offsets[3] : 0;
+  const auto _at0 = std::chrono::steady_clock::now();
   if (!run_quantize_activation(cache, transform_pipeline, program, activation, tensor_offsets[0], weight, tensor_offsets[1], stream_context, &error)) {
     ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
     log_ane_rowwise_error(context, error);
     return 0;
   }
+  const auto _at1 = std::chrono::steady_clock::now();
   if (!evaluate_program(cache, program, &error)) {
     ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
     log_ane_rowwise_error(context, error);
     return 0;
   }
+  const auto _at2 = std::chrono::steady_clock::now();
   if (!run_dequantize_output(
           cache,
           transform_pipeline,
@@ -1297,6 +1300,35 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
     log_ane_rowwise_error(context, error);
     return 0;
   }
+  const auto _at3 = std::chrono::steady_clock::now();
+#if CCV_METAL_LOGGING_ENABLE
+  if (METAL_LOG_LEVEL(context) >= 1) {
+    static std::mutex ane_prof_mtx;
+    static double aq_ms = 0, aa_ms = 0, ad_ms = 0;
+    static uint64_t acalls = 0, abatch = 0;
+    static auto abatch_start = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(ane_prof_mtx);
+    aq_ms += std::chrono::duration<double, std::milli>(_at1 - _at0).count();
+    aa_ms += std::chrono::duration<double, std::milli>(_at2 - _at1).count();
+    ad_ms += std::chrono::duration<double, std::milli>(_at3 - _at2).count();
+    acalls++;
+    if (acalls >= 168) {
+      uint64_t f_ns = 0, f_calls = 0, f_bytes = 0;
+      ccv_nnc_mps_consume_file_prof(&f_ns, &f_calls, &f_bytes);
+      const double wall_ms = std::chrono::duration<double, std::milli>(_at3 - abatch_start).count();
+      char pmsg[320];
+      std::snprintf(pmsg, sizeof(pmsg),
+          "ANE-ONLY #%llu (flags=0x%llx): wall=%.0fms | mmap=%.0fms(%llu,%.1fGB) quant=%.0fms ane_eval=%.0fms deq=%.0fms",
+          (unsigned long long)++abatch, (unsigned long long)ccv_nnc_flags(), wall_ms,
+          f_ns * 1e-6, (unsigned long long)f_calls, f_bytes / 1e9,
+          aq_ms, aa_ms, ad_ms);
+      ccv_nnc_mfa_log_message(pmsg);
+      aq_ms = aa_ms = ad_ms = 0;
+      acalls = 0;
+      abatch_start = _at3;
+    }
+  }
+#endif
   ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
   return 1;
 }

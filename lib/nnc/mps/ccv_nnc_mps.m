@@ -737,10 +737,9 @@ static void _ccv_nnc_mps_record_and_prefetch(const int fd, const off_t offset, c
                 prefetch_queue = dispatch_queue_create("com.ccv.mps.rdadvise", attr);
         });
         int match = -1;
-        int p1_idx = -1;
-        int p2_idx = -1;
-        ccv_nnc_mps_prefetch_item_t p1 = {};
-        ccv_nnc_mps_prefetch_item_t p2 = {};
+        ccv_nnc_mps_prefetch_item_t batch[6] = {};
+        int batch_indices[6] = {};
+        int batch_len = 0;
         os_unfair_lock_lock(&seq_lock);
         if (cursor >= 0) {
                 for (int probe = 1; probe <= 4 && cursor + probe < seq_count; probe++) {
@@ -773,29 +772,46 @@ static void _ccv_nnc_mps_record_and_prefetch(const int fd, const off_t offset, c
                 if (match < cursor)
                         last_prefetched_idx = match;
                 if (was_prefetched_out)
-                        *was_prefetched_out = (match <= last_prefetched_idx || (cursor >= 0 && match <= cursor + 2)) ? 1 : 0;
+                        *was_prefetched_out = (match <= last_prefetched_idx) ? 1 : 0;
                 cursor = match;
-                if (match + 1 < seq_count && match + 1 > last_prefetched_idx) {
-                        p1_idx = match + 1;
-                        p1 = seq[p1_idx];
-                        last_prefetched_idx = p1_idx;
-                }
-                if (match + 2 < seq_count && match + 2 > last_prefetched_idx) {
-                        p2_idx = match + 2;
-                        p2 = seq[p2_idx];
-                        last_prefetched_idx = p2_idx;
+                size_t ahead_bytes = 0;
+                for (int k = 1; k <= 6 && match + k < seq_count; k++) {
+                        const int target = match + k;
+                        if (target > last_prefetched_idx) {
+                                if (ahead_bytes + seq[target].size > (size_t)(512 * 1024 * 1024) && batch_len > 0)
+                                        break;
+                                batch[batch_len] = seq[target];
+                                batch_indices[batch_len] = target;
+                                batch_len++;
+                                ahead_bytes += seq[target].size;
+                                last_prefetched_idx = target;
+                        }
                 }
         }
         os_unfair_lock_unlock(&seq_lock);
-        if (p1_idx >= 0 || p2_idx >= 0) {
+        if (batch_len > 0) {
+                __block ccv_nnc_mps_prefetch_item_t items[6];
+                __block int idxs[6];
+                for (int i = 0; i < batch_len; i++) {
+                        items[i] = batch[i];
+                        idxs[i] = batch_indices[i];
+                }
                 dispatch_async(prefetch_queue, ^{
-                        if (p1_idx >= 0 && p1.fd >= 0 && p1.size > 0) {
-                                struct radvisory rad1 = { p1.offset, (int)ccv_min(p1.size, (size_t)(256 * 1024 * 1024)) };
-                                fcntl(p1.fd, F_RDADVISE, &rad1);
-                        }
-                        if (p2_idx >= 0 && p2.fd >= 0 && p2.size > 0) {
-                                struct radvisory rad2 = { p2.offset, (int)ccv_min(p2.size, (size_t)(256 * 1024 * 1024)) };
-                                fcntl(p2.fd, F_RDADVISE, &rad2);
+                        for (int i = 0; i < batch_len; i++) {
+                                os_unfair_lock_lock(&seq_lock);
+                                const int cur = cursor;
+                                os_unfair_lock_unlock(&seq_lock);
+                                if (idxs[i] <= cur)
+                                        continue;
+                                if (items[i].fd < 0 || items[i].size == 0)
+                                        continue;
+                                struct radvisory rad = { items[i].offset, (int)ccv_min(items[i].size, (size_t)(256 * 1024 * 1024)) };
+                                fcntl(items[i].fd, F_RDADVISE, &rad);
+                                void* va = mmap(0, items[i].size, PROT_READ, MAP_PRIVATE, items[i].fd, items[i].offset);
+                                if (va != MAP_FAILED) {
+                                        madvise(va, items[i].size, MADV_SEQUENTIAL | MADV_WILLNEED);
+                                        munmap(va, items[i].size);
+                                }
                         }
                 });
         }
@@ -825,7 +841,7 @@ id<MTLBuffer> mpgetbuffer(const ccv_nnc_tensor_t* const tensor)
                         return nil;
                 unsigned char* const aligned_ptr = (unsigned char*)((uintptr_t)bufptr & -vm_page_size);
                 assert(aligned_ptr == bufptr);
-                madvise(bufptr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
+                madvise(bufptr, size, was_prefetched ? MADV_SEQUENTIAL : (MADV_SEQUENTIAL | MADV_WILLNEED));
                 if (ccv_nnc_flags() & CCV_NNC_DISABLE_MMAP_MTL_BUFFER)
                 {
 #ifdef __x86_64__
