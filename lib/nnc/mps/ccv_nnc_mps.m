@@ -790,27 +790,32 @@ static void _ccv_nnc_mps_record_and_prefetch(const int fd, const off_t offset, c
         }
         os_unfair_lock_unlock(&seq_lock);
         if (batch_len > 0) {
-                __block ccv_nnc_mps_prefetch_item_t items[6];
-                __block int idxs[6];
+                typedef struct {
+                        ccv_nnc_mps_prefetch_item_t items[6];
+                        int idxs[6];
+                        int len;
+                } ccv_nnc_mps_prefetch_batch_t;
+                ccv_nnc_mps_prefetch_batch_t job = {};
+                job.len = batch_len;
                 for (int i = 0; i < batch_len; i++) {
-                        items[i] = batch[i];
-                        idxs[i] = batch_indices[i];
+                        job.items[i] = batch[i];
+                        job.idxs[i] = batch_indices[i];
                 }
                 dispatch_async(prefetch_queue, ^{
-                        for (int i = 0; i < batch_len; i++) {
+                        for (int i = 0; i < job.len; i++) {
                                 os_unfair_lock_lock(&seq_lock);
                                 const int cur = cursor;
                                 os_unfair_lock_unlock(&seq_lock);
-                                if (idxs[i] <= cur)
+                                if (job.idxs[i] <= cur)
                                         continue;
-                                if (items[i].fd < 0 || items[i].size == 0)
+                                if (job.items[i].fd < 0 || job.items[i].size == 0)
                                         continue;
-                                struct radvisory rad = { items[i].offset, (int)ccv_min(items[i].size, (size_t)(256 * 1024 * 1024)) };
-                                fcntl(items[i].fd, F_RDADVISE, &rad);
-                                void* va = mmap(0, items[i].size, PROT_READ, MAP_PRIVATE, items[i].fd, items[i].offset);
+                                struct radvisory rad = { job.items[i].offset, (int)ccv_min(job.items[i].size, (size_t)(256 * 1024 * 1024)) };
+                                fcntl(job.items[i].fd, F_RDADVISE, &rad);
+                                void* va = mmap(0, job.items[i].size, PROT_READ, MAP_PRIVATE, job.items[i].fd, job.items[i].offset);
                                 if (va != MAP_FAILED) {
-                                        madvise(va, items[i].size, MADV_SEQUENTIAL | MADV_WILLNEED);
-                                        munmap(va, items[i].size);
+                                        madvise(va, job.items[i].size, MADV_SEQUENTIAL | MADV_WILLNEED);
+                                        munmap(va, job.items[i].size);
                                 }
                         }
                 });
