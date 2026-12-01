@@ -1120,11 +1120,7 @@ static int run_int8_matmul_split_gemm(
     log_ane_rowwise_error(context, bridge_error(error_buffer));
     return 0;
   }
-  if (!ccv_nnc_mfa_ane_rowwise_fast_fence_prepare(cache, error_buffer, sizeof(error_buffer))) {
-    ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
-    log_ane_rowwise_error(context, bridge_error(error_buffer));
-    return 0;
-  }
+
   const size_t element_size = io_precision(params.data_type).size();
   const size_t weight_scale_offset = tensor_offsets[1] + rowwise_8i_scale_offset(params.N, params.K);
   for (uint32_t tile = 0; tile < tile_count; tile++) {
@@ -1140,16 +1136,14 @@ static int run_int8_matmul_split_gemm(
     // The tile's ANE rows follow its GPU rows.
     PipelineValue<ANERowwiseTransformKernel>* const transform_pipeline = find_transform_pipeline(context, ane_params, gpu_m, gpu_m);
     const auto _pt0 = std::chrono::steady_clock::now();
-    const uint32_t fence = ccv_nnc_mfa_ane_rowwise_fast_fence_next_value(cache, kHybridPrepFenceIndex);
-    if (!run_quantize_activation(cache, transform_pipeline, program, tensors[0], gpu_offsets[0], tensors[1], tensor_offsets[1], stream_context, &error, fence)) {
+    if (!run_quantize_activation(cache, transform_pipeline, program, tensors[0], gpu_offsets[0], tensors[1], tensor_offsets[1], stream_context, &error, 0)) {
       ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
       log_ane_rowwise_error(context, error);
       return tile ? -1 : 0;
     }
-    ccv_nnc_stream_context_commit(stream_context);
     const auto _pt1 = std::chrono::steady_clock::now();
-    bool ok = ccv_nnc_mfa_ane_rowwise_fast_fence_cpu_wait(cache, kHybridPrepFenceIndex, fence, error_buffer, sizeof(error_buffer));
-    const auto _pt2 = std::chrono::steady_clock::now();
+    bool ok = true;
+    const auto _pt2 = _pt1;
     if (ok) {
       mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
       ccv_nnc_mfa_encode_scaled_gemm(context, int8_matmul_split_gpu_params(params, gpu_m), command_batch, gpu_tensors, gpu_offsets);
