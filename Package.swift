@@ -1,5 +1,9 @@
 // swift-tools-version:5.9
+import Foundation
 import PackageDescription
+
+let dtoMetalLogging = FileManager.default.fileExists(
+    atPath: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent(".dto_enable_metal_logging").path)
 
 let package = Package(
     name: "ccv",
@@ -173,6 +177,7 @@ let package = Package(
                 .define("HAVE_ACCELERATE_FRAMEWORK"),
                 .define("USE_DISPATCH"),
                 .define("HAVE_MPS"),
+                .define("CCV_METAL_LOGGING_ENABLE", to: dtoMetalLogging ? "1" : "0"),
                 .unsafeFlags(["-fblocks", "-fno-objc-arc", "-w"])
             ],
             cxxSettings: [
@@ -182,6 +187,7 @@ let package = Package(
                 .headerSearchPath("mfa/3rdparty/metal-cpp"),
                 .headerSearchPath("mfa/kernels"),
                 .define("HAVE_MPS"),
+                .define("CCV_METAL_LOGGING_ENABLE", to: dtoMetalLogging ? "1" : "0"),
                 .unsafeFlags(["-std=c++17", "-w"])
             ],
             linkerSettings: [

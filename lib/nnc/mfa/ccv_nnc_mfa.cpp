@@ -141,6 +141,14 @@ uint8_t ccv_nnc_mfa_neural_accelerators_support_bfloat(ccv_nnc_mfa_context_t* co
 }
 
 uint16_t ccv_nnc_mfa_context_log_level(mfa::context* context) {
+#if CCV_METAL_LOGGING_ENABLE
+  const char* log_level_repr = getenv("CCV_METAL_LOG_LEVEL");
+  if (log_level_repr) {
+    int log_level_raw = atoi(log_level_repr);
+    if (log_level_raw >= 0 && log_level_raw <= 4)
+      return uint16_t(log_level_raw);
+  }
+#endif
   return context->log_level;
 }
 

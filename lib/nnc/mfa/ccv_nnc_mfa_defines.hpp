@@ -79,11 +79,7 @@ typedef MTLCommandBatch mtl_command_batch_t;
 
 #if CCV_METAL_LOGGING_ENABLE
 
-#ifdef __cplusplus
-#define METAL_LOG_LEVEL(CONTEXT) CONTEXT->log_level
-#else
 #define METAL_LOG_LEVEL(CONTEXT) ccv_nnc_mfa_context_log_level(CONTEXT)
-#endif // __cplusplus
 
 #else // CCV_NNC_METAL_LOGGING_ENABLE
 
