@@ -63,6 +63,10 @@ static uint32_t select_matmul_k_split(const uint32_t M, const uint32_t K) noexce
     return 1;
   if (K <= direct_k_limit * 2 && (K % 2) == 0)
     return 2;
+  if (K <= direct_k_limit * 4 && (K % 4) == 0)
+    return 4;
+  if (K <= direct_k_limit * 8 && (K % 8) == 0)
+    return 8;
   if ((K % 4) == 0)
     return 4;
   if ((K % 2) == 0)
@@ -1446,69 +1450,6 @@ static int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(
   [command_buffer release];
   set_error(error_out, error_out_size, "");
   return 1;
-}
-
-int ccv_nnc_mfa_ane_rowwise_coreml_upload_weight_cpu(
-    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
-    mtl_buffer_t* weight,
-    size_t weight_offset,
-    size_t weight_bytes,
-    char* error_out,
-    size_t error_out_size)
-{
-  if (!cache || !weight || !cache->scratch.weight_pixel_buffer || !cache->scratch.weight_surface_buffer) {
-    set_error(error_out, error_out_size, "weight pixel buffer is not available");
-    return 0;
-  }
-  id<MTLBuffer> const src_buf = (__bridge id<MTLBuffer>)(void*)weight;
-  const void* const src_base = [src_buf contents];
-  if (!src_base || src_buf.storageMode != MTLStorageModeShared || weight_offset + weight_bytes > src_buf.length) {
-    set_error(error_out, error_out_size, "weight buffer is not CPU-accessible");
-    return 0;
-  }
-  CVPixelBufferRef const pb = cache->scratch.weight_pixel_buffer;
-  const CVReturn lock_rc = CVPixelBufferLockBaseAddress(pb, 0);
-  if (lock_rc != kCVReturnSuccess) {
-    set_error(error_out, error_out_size, "CVPixelBufferLockBaseAddress failed");
-    return 0;
-  }
-  void* const dst_base = CVPixelBufferGetBaseAddress(pb);
-  const size_t dst_bytes = CVPixelBufferGetBytesPerRow(pb) * CVPixelBufferGetHeight(pb);
-  if (!dst_base || weight_bytes > dst_bytes) {
-    CVPixelBufferUnlockBaseAddress(pb, 0);
-    set_error(error_out, error_out_size, "weight pixel buffer size mismatch");
-    return 0;
-  }
-  memcpy(dst_base, static_cast<const uint8_t*>(src_base) + weight_offset, weight_bytes);
-  CVPixelBufferUnlockBaseAddress(pb, 0);
-  set_error(error_out, error_out_size, "");
-  return 1;
-}
-
-mtl_command_buffer_t* ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait_public(
-    ccv_nnc_stream_context_t* stream_context,
-    mtl_command_batch_t* command_batch,
-    int use_mps_wrapper,
-    char* error_out,
-    size_t error_out_size)
-{
-  return ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait(
-      stream_context,
-      command_batch,
-      use_mps_wrapper,
-      error_out,
-      error_out_size);
-}
-
-int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer_public(
-    mtl_command_buffer_t* command_buffer_handle,
-    char* error_out,
-    size_t error_out_size)
-{
-  return ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(
-      command_buffer_handle,
-      error_out,
-      error_out_size);
 }
 
 int ccv_nnc_mfa_ane_rowwise_finish_command_batch_async(
