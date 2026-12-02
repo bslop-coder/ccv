@@ -727,14 +727,16 @@ static void _ccv_nnc_mps_record_and_prefetch(const int fd, const off_t offset, c
 {
         static dispatch_once_t once;
         static dispatch_queue_t prefetch_queue;
+        static dispatch_semaphore_t prefetch_sem;
         static os_unfair_lock seq_lock = OS_UNFAIR_LOCK_INIT;
         static ccv_nnc_mps_prefetch_item_t seq[2048];
         static int seq_count = 0;
         static int cursor = -1;
         static int last_prefetched_idx = -1;
         dispatch_once(&once, ^{
-                dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+                dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0);
                 prefetch_queue = dispatch_queue_create("com.ccv.mps.rdadvise", attr);
+                prefetch_sem = dispatch_semaphore_create(2);
         });
         int match = -1;
         ccv_nnc_mps_prefetch_item_t batch[6] = {};
@@ -774,18 +776,22 @@ static void _ccv_nnc_mps_record_and_prefetch(const int fd, const off_t offset, c
                 if (was_prefetched_out)
                         *was_prefetched_out = (match <= last_prefetched_idx) ? 1 : 0;
                 cursor = match;
-                size_t ahead_bytes = 0;
-                for (int k = 1; k <= 3 && match + k < seq_count; k++) {
-                        const int target = match + k;
-                        if (target > last_prefetched_idx) {
-                                if (ahead_bytes + seq[target].size > (size_t)(300 * 1024 * 1024) && batch_len > 0)
-                                        break;
-                                batch[batch_len] = seq[target];
-                                batch_indices[batch_len] = target;
-                                batch_len++;
-                                ahead_bytes += seq[target].size;
-                                last_prefetched_idx = target;
+                if (dispatch_semaphore_wait(prefetch_sem, DISPATCH_TIME_NOW) == 0) {
+                        size_t ahead_bytes = 0;
+                        for (int k = 1; k <= 4 && match + k < seq_count; k++) {
+                                const int target = match + k;
+                                if (target > last_prefetched_idx) {
+                                        if (ahead_bytes + seq[target].size > (size_t)(400 * 1024 * 1024) && batch_len > 0)
+                                                break;
+                                        batch[batch_len] = seq[target];
+                                        batch_indices[batch_len] = target;
+                                        batch_len++;
+                                        ahead_bytes += seq[target].size;
+                                        last_prefetched_idx = target;
+                                }
                         }
+                        if (batch_len == 0)
+                                dispatch_semaphore_signal(prefetch_sem);
                 }
         }
         os_unfair_lock_unlock(&seq_lock);
@@ -832,6 +838,7 @@ static void _ccv_nnc_mps_record_and_prefetch(const int fd, const off_t offset, c
                                         munmap(va, job.items[i].size);
                                 }
                         }
+                        dispatch_semaphore_signal(prefetch_sem);
                 });
         }
 }

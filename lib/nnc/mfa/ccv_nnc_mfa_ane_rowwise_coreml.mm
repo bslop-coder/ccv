@@ -63,6 +63,10 @@ static uint32_t select_matmul_k_split(const uint32_t M, const uint32_t K) noexce
     return 1;
   if (K <= direct_k_limit * 2 && (K % 2) == 0)
     return 2;
+  if (K <= direct_k_limit * 4 && (K % 4) == 0)
+    return 4;
+  if (K <= direct_k_limit * 8 && (K % 8) == 0)
+    return 8;
   if ((K % 4) == 0)
     return 4;
   if ((K % 2) == 0)
@@ -669,12 +673,25 @@ static NSString* generate_dynamic_i8_two_input_matmul_scaled_mil(
       [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> xh%u = dequantize(input = xq%u, scale = dq_scale)[name = string(\"xh%u\")];\n", split_K, padded_M, i, i, i];
       [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> mm%u = matmul(transpose_x = mm_transpose_x_0, transpose_y = mm_transpose_y_0, x = wh%u, y = xh%u)[name = string(\"mm%u\")];\n", N, padded_M, i, i, i, i];
     }
-    if (k_split == 2) {
-      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> mm = add(x = mm0, y = mm1)[name = string(\"mm\")];\n", N, padded_M];
-    } else {
-      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> sum01 = add(x = mm0, y = mm1)[name = string(\"sum01\")];\n", N, padded_M];
-      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> sum23 = add(x = mm2, y = mm3)[name = string(\"sum23\")];\n", N, padded_M];
-      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> mm = add(x = sum01, y = sum23)[name = string(\"mm\")];\n", N, padded_M];
+    std::vector<NSString*> terms;
+    terms.reserve(k_split);
+    for (uint32_t i = 0; i < k_split; ++i)
+      terms.push_back([NSString stringWithFormat:@"mm%u", i]);
+    uint32_t sum_idx = 0;
+    while (terms.size() > 1) {
+      std::vector<NSString*> next_terms;
+      next_terms.reserve((terms.size() + 1) / 2);
+      for (size_t i = 0; i < terms.size(); i += 2) {
+        if (i + 1 < terms.size()) {
+          const bool is_final = (terms.size() == 2);
+          NSString* const out_name = is_final ? @"mm" : [NSString stringWithFormat:@"sum%u", sum_idx++];
+          [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> %@ = add(x = %@, y = %@)[name = string(\"%@\")];\n", N, padded_M, out_name, terms[i], terms[i + 1], out_name];
+          next_terms.push_back(out_name);
+        } else {
+          next_terms.push_back(terms[i]);
+        }
+      }
+      terms = std::move(next_terms);
     }
   }
   [mil appendString:@"    } -> (mm);\n}\n"];

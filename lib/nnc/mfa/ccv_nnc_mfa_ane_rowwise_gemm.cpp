@@ -1306,8 +1306,13 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
     static std::mutex ane_prof_mtx;
     static double aq_ms = 0, aa_ms = 0, ad_ms = 0;
     static uint64_t acalls = 0, abatch = 0;
-    static auto abatch_start = std::chrono::steady_clock::now();
+    static bool abatch_started = false;
+    static auto abatch_start = _at0;
     std::lock_guard<std::mutex> lk(ane_prof_mtx);
+    if (!abatch_started) {
+      abatch_start = _at0;
+      abatch_started = true;
+    }
     aq_ms += std::chrono::duration<double, std::milli>(_at1 - _at0).count();
     aa_ms += std::chrono::duration<double, std::milli>(_at2 - _at1).count();
     ad_ms += std::chrono::duration<double, std::milli>(_at3 - _at2).count();
