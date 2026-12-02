@@ -426,7 +426,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			ccv_nnc_mfa_context_supported(context) &&
 			ccv_nnc_mfa_supports_int8_ane(context) &&
 			!(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA) &&
-			!(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_ANE);
+			!(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_ANE) && (!getenv("DTO_ANE_MODE") || atoi(getenv("DTO_ANE_MODE")) != 0);
 		const int use_neural_accelerators =
 			!(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS) &&
 			ccv_nnc_mfa_has_neural_accelerators(context) &&
@@ -562,7 +562,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		const int use_ane_and_gpu_rowwise_gemm =
 			use_ane_rowwise_gemm &&
 			(use_neural_accelerators ? use_scaled_gemm : (!is_batched && !(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_GEMM))) &&
-			!(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_ANE_AND_GPU) &&
+			!(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_ANE_AND_GPU) && (!getenv("DTO_ANE_MODE") || atoi(getenv("DTO_ANE_MODE")) != 1) &&
 			ccv_nnc_mfa_choose_ane_na_rowwise_split_rows_per_batch(context, ane_and_gpu_params, &ane_and_gpu_ane_rows);
 		if (use_ane_and_gpu_rowwise_gemm && ane_and_gpu_ane_rows > 0 && ane_and_gpu_ane_rows < ane_and_gpu_params.M)
 		{

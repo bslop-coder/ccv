@@ -775,10 +775,10 @@ static void _ccv_nnc_mps_record_and_prefetch(const int fd, const off_t offset, c
                         *was_prefetched_out = (match <= last_prefetched_idx) ? 1 : 0;
                 cursor = match;
                 size_t ahead_bytes = 0;
-                for (int k = 1; k <= 6 && match + k < seq_count; k++) {
+                for (int k = 1; k <= 3 && match + k < seq_count; k++) {
                         const int target = match + k;
                         if (target > last_prefetched_idx) {
-                                if (ahead_bytes + seq[target].size > (size_t)(512 * 1024 * 1024) && batch_len > 0)
+                                if (ahead_bytes + seq[target].size > (size_t)(300 * 1024 * 1024) && batch_len > 0)
                                         break;
                                 batch[batch_len] = seq[target];
                                 batch_indices[batch_len] = target;
@@ -815,6 +815,20 @@ static void _ccv_nnc_mps_record_and_prefetch(const int fd, const off_t offset, c
                                 void* va = mmap(0, job.items[i].size, PROT_READ, MAP_PRIVATE, job.items[i].fd, job.items[i].offset);
                                 if (va != MAP_FAILED) {
                                         madvise(va, job.items[i].size, MADV_SEQUENTIAL | MADV_WILLNEED);
+                                        const size_t pg = (size_t)vm_page_size;
+                                        volatile const uint8_t* p = (volatile const uint8_t*)va;
+                                        uint8_t sink = 0;
+                                        for (size_t off = 0; off < job.items[i].size; off += pg) {
+                                                if ((off & ((1u << 20) - 1u)) == 0) {
+                                                        os_unfair_lock_lock(&seq_lock);
+                                                        const int cur2 = cursor;
+                                                        os_unfair_lock_unlock(&seq_lock);
+                                                        if (job.idxs[i] <= cur2)
+                                                                break;
+                                                }
+                                                sink ^= p[off];
+                                        }
+                                        (void)sink;
                                         munmap(va, job.items[i].size);
                                 }
                         }
