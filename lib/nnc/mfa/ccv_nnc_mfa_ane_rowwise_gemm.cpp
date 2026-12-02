@@ -428,12 +428,51 @@ static bool run_quantize_activation(
     command_batch->finishCommand(encoder);
   }
   char error_buffer[1024] = {};
+  const size_t weight_bytes = (size_t)program_N * program_K * sizeof(int8_t);
+  const bool use_cpu_weight_upload =
+      !prep_fence_value &&
+      weight &&
+      weight->storageMode() == MTL::StorageModeShared &&
+      weight->contents() != nullptr;
+  if (use_cpu_weight_upload) {
+    const int use_mps_wrapper =
+        (stream_context && (uint64_t)program_M * program_K <= kPrivateQuantCommitActivationElementsThreshold) ? 1 : 0;
+    mtl_command_buffer_t* const wait_cb =
+        ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait_public(
+            stream_context,
+            command_batch,
+            use_mps_wrapper,
+            error_buffer,
+            sizeof(error_buffer));
+    if (!wait_cb) {
+      if (error_out)
+        *error_out = bridge_error(error_buffer).empty() ? "activation quantize commit failed" : bridge_error(error_buffer);
+      return false;
+    }
+    const int cpu_ok = ccv_nnc_mfa_ane_rowwise_coreml_upload_weight_cpu(
+        cache,
+        weight,
+        weight_offset,
+        weight_bytes,
+        error_buffer,
+        sizeof(error_buffer));
+    const int wait_ok = ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer_public(
+        wait_cb,
+        error_buffer,
+        sizeof(error_buffer));
+    if (!cpu_ok || !wait_ok) {
+      if (error_out)
+        *error_out = bridge_error(error_buffer).empty() ? "activation quantize wait or cpu weight upload failed" : bridge_error(error_buffer);
+      return false;
+    }
+    return true;
+  }
   const int weight_upload_ok = ccv_nnc_mfa_ane_rowwise_coreml_append_weight_upload(
       cache,
       command_batch,
       weight,
       weight_offset,
-      (size_t)program_N * program_K * sizeof(int8_t),
+      weight_bytes,
       error_buffer,
       sizeof(error_buffer));
   if (!weight_upload_ok) {

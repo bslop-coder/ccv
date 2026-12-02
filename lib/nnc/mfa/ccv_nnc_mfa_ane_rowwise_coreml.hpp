@@ -65,6 +65,24 @@ int ccv_nnc_mfa_ane_rowwise_coreml_append_weight_upload(
     char* error_out,
     size_t error_out_size);
 
+int ccv_nnc_mfa_ane_rowwise_coreml_upload_weight_cpu(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
+    mtl_buffer_t* weight,
+    size_t weight_offset,
+    size_t weight_bytes,
+    char* error_out,
+    size_t error_out_size);
+mtl_command_buffer_t* ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait_public(
+    ccv_nnc_stream_context_t* stream_context,
+    mtl_command_batch_t* command_batch,
+    int use_mps_wrapper,
+    char* error_out,
+    size_t error_out_size);
+int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer_public(
+    mtl_command_buffer_t* command_buffer_handle,
+    char* error_out,
+    size_t error_out_size);
+
 int ccv_nnc_mfa_ane_rowwise_fast_fence_prepare(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
     char* error_out,
