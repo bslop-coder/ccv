@@ -381,6 +381,100 @@ static bool ensure_shared_scratch(
   return ok != 0;
 }
 
+static bool ensure_io_scratch(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* const cache,
+    const ccv_nnc_mfa_ane_rowwise_gemm_params_t params,
+    std::string* const error_out)
+{
+  char error_buffer[1024] = {};
+  const int ok = ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_io_scratch(
+      cache, rowwise_padded_total_rows(params), params.N, params.K, error_buffer, sizeof(error_buffer));
+  if (!ok && error_out)
+    *error_out = bridge_error(error_buffer);
+  return ok != 0;
+}
+
+static bool ensure_weight_scratch(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* const cache,
+    const ccv_nnc_mfa_ane_rowwise_gemm_params_t params,
+    std::string* const error_out)
+{
+  char error_buffer[1024] = {};
+  const int ok = ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_weight_scratch(
+      cache, params.N, params.K, error_buffer, sizeof(error_buffer));
+  if (!ok && error_out)
+    *error_out = bridge_error(error_buffer);
+  return ok != 0;
+}
+
+static mtl_command_buffer_t* submit_quantize_activation_async(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* const cache,
+    PipelineValue<ANERowwiseTransformKernel>* const transform_pipeline,
+    const ccv_nnc_mfa_ane_rowwise_coreml_program_t* const program,
+    mtl_buffer_t* const activation,
+    const size_t activation_offset,
+    ccv_nnc_stream_context_t* const stream_context,
+    std::string* const error_out)
+{
+  auto* const kernel = transform_pipeline->kernel;
+  const uint32_t program_M = ccv_nnc_mfa_ane_rowwise_coreml_program_M(program);
+  const uint32_t program_K = ccv_nnc_mfa_ane_rowwise_coreml_program_K(program);
+  const bool fused = program_K <= 8192;
+  const bool row_prepare = kernel->activationHadamard256 || fused;
+  const MTL::Size prep_grid = row_prepare ? kernel->activationPrepareGridSize(program_M, program_K) : MTL::Size(program_M, 1, 1);
+  const MTL::Size prep_tg = row_prepare ? kernel->activationPrepareThreadgroupSize(program_K) : MTL::Size(256, 1, 1);
+  mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
+  auto encoder = command_batch->startCommand();
+  encoder->setComputePipelineState(transform_pipeline->pipeline.get());
+  encoder->useResource(activation, MTL::ResourceUsageRead);
+  encoder->useResource(ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_scales_buffer(cache), MTL::ResourceUsageWrite);
+  encoder->setBuffer(activation, activation_offset, 0);
+  encoder->setBuffer(ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_scales_buffer(cache), 0, 1);
+  if (fused) {
+    encoder->useResource(ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_surface_buffer(cache), MTL::ResourceUsageWrite);
+    encoder->setBuffer(ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_surface_buffer(cache), 0, 2);
+  }
+  encoder->dispatchThreadgroups(prep_grid, prep_tg);
+  command_batch->finishCommand(encoder);
+  if (!fused) {
+    encoder = command_batch->startCommand();
+    encoder->setComputePipelineState(transform_pipeline->second.get());
+    encoder->useResource(activation, MTL::ResourceUsageRead);
+    encoder->useResource(ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_scales_buffer(cache), MTL::ResourceUsageRead);
+    encoder->useResource(ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_surface_buffer(cache), MTL::ResourceUsageWrite);
+    encoder->setBuffer(activation, activation_offset, 0);
+    encoder->setBuffer(ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_scales_buffer(cache), 0, 1);
+    encoder->setBuffer(ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_surface_buffer(cache), 0, 2);
+    encoder->dispatchThreadgroups(kernel->activationQuantizeGridSize(program_M, program_K), kernel->activationQuantizeThreadgroupSize());
+    command_batch->finishCommand(encoder);
+  }
+  const int use_mps_wrapper = (stream_context && (uint64_t)program_M * program_K <= kPrivateQuantCommitActivationElementsThreshold) ? 1 : 0;
+  char error_buffer[1024] = {};
+  mtl_command_buffer_t* const cb = ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait(stream_context, command_batch, use_mps_wrapper, error_buffer, sizeof(error_buffer));
+  if (!cb && error_out)
+    *error_out = bridge_error(error_buffer).empty() ? "activation quantize command failed" : bridge_error(error_buffer);
+  return cb;
+}
+
+static bool run_weight_upload_only(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* const cache,
+    const ccv_nnc_mfa_ane_rowwise_coreml_program_t* const program,
+    mtl_buffer_t* const weight,
+    const size_t weight_offset,
+    ccv_nnc_stream_context_t* const stream_context,
+    std::string* const error_out)
+{
+  mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
+  char error_buffer[1024] = {};
+  const size_t bytes = (size_t)ccv_nnc_mfa_ane_rowwise_coreml_program_N(program) * ccv_nnc_mfa_ane_rowwise_coreml_program_K(program) * sizeof(int8_t);
+  const int ok =
+      ccv_nnc_mfa_ane_rowwise_coreml_append_weight_upload(cache, command_batch, weight, weight_offset, bytes, error_buffer, sizeof(error_buffer)) &&
+      ccv_nnc_mfa_ane_rowwise_finish_command_batch_and_wait(stream_context, command_batch, 0, error_buffer, sizeof(error_buffer));
+  if (!ok && error_out)
+    *error_out = bridge_error(error_buffer).empty() ? "weight upload command failed" : bridge_error(error_buffer);
+  return ok != 0;
+}
+
 static bool run_quantize_activation(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* const cache,
     PipelineValue<ANERowwiseTransformKernel>* const transform_pipeline,
@@ -1247,8 +1341,7 @@ static int run_ane_rowwise_gemm_impl(
     log_ane_rowwise_error(context, error);
     return 0;
   }
-  const bool skip_weight_upload =
-      (ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(cache, fd, (off_t)file_offset, params.N, params.K) != 0);
+  const auto _at0 = std::chrono::steady_clock::now();
   struct PreblitSeqItem {
     int fd;
     int64_t file_offset;
@@ -1298,7 +1391,7 @@ static int run_ane_rowwise_gemm_impl(
       }
     }
   }
-  if (!ensure_shared_scratch(cache, params, &error)) {
+  if (!ensure_io_scratch(cache, params, &error)) {
     log_ane_rowwise_error(context, error);
     return 0;
   }
@@ -1322,8 +1415,29 @@ static int run_ane_rowwise_gemm_impl(
   }
   const size_t weight_scale_offset = tensor_offsets[1] + rowwise_8i_scale_offset(params.N, params.K);
   const size_t bias_offset = params.fused_bias ? tensor_offsets[3] : 0;
-  const auto _at0 = std::chrono::steady_clock::now();
-  if (!run_quantize_activation(cache, transform_pipeline, program, activation, tensor_offsets[0], weight, tensor_offsets[1], stream_context, &error, 0, skip_weight_upload)) {
+  mtl_command_buffer_t* const quant_cb = submit_quantize_activation_async(cache, transform_pipeline, program, activation, tensor_offsets[0], stream_context, &error);
+  if (!quant_cb) {
+    ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
+    log_ane_rowwise_error(context, error);
+    return 0;
+  }
+  const auto _at_qenc = std::chrono::steady_clock::now();
+  const bool skip_weight_upload =
+      (ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(cache, fd, (off_t)file_offset, params.N, params.K) != 0);
+  if (!ensure_weight_scratch(cache, params, &error)) {
+    ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(quant_cb, nullptr, 0);
+    ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
+    log_ane_rowwise_error(context, error);
+    return 0;
+  }
+  const auto _at_pb = std::chrono::steady_clock::now();
+  char wait_err[1024] = {};
+  if (!ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(quant_cb, wait_err, sizeof(wait_err))) {
+    ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
+    log_ane_rowwise_error(context, bridge_error(wait_err).empty() ? "activation quantize command failed" : bridge_error(wait_err));
+    return 0;
+  }
+  if (!skip_weight_upload && !run_weight_upload_only(cache, program, weight, tensor_offsets[1], stream_context, &error)) {
     ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
     log_ane_rowwise_error(context, error);
     return 0;
@@ -1360,7 +1474,7 @@ static int run_ane_rowwise_gemm_impl(
 #if CCV_METAL_LOGGING_ENABLE
   if (METAL_LOG_LEVEL(context) >= 1) {
     static std::mutex ane_prof_mtx;
-    static double aq_ms = 0, aa_ms = 0, ad_ms = 0;
+    static double ap_ms = 0, apb_ms = 0, aq_ms = 0, aa_ms = 0, ad_ms = 0;
     static uint64_t acalls = 0, abatch = 0, preblit_hits = 0;
     static bool abatch_started = false;
     static auto abatch_start = _at0;
@@ -1369,24 +1483,29 @@ static int run_ane_rowwise_gemm_impl(
       abatch_start = _at0;
       abatch_started = true;
     }
-    aq_ms += std::chrono::duration<double, std::milli>(_at1 - _at0).count();
+    ap_ms += std::chrono::duration<double, std::milli>(_at_qenc - _at0).count();
+    apb_ms += std::chrono::duration<double, std::milli>(_at_pb - _at_qenc).count();
+    aq_ms += std::chrono::duration<double, std::milli>(_at1 - _at_pb).count();
     aa_ms += std::chrono::duration<double, std::milli>(_at2 - _at1).count();
     ad_ms += std::chrono::duration<double, std::milli>(_at3 - _at2).count();
     if (skip_weight_upload)
       preblit_hits++;
     acalls++;
     if (acalls >= 168) {
-      uint64_t f_ns = 0, f_calls = 0, f_bytes = 0;
+      uint64_t f_ns = 0, f_calls = 0, f_bytes = 0, w_ns = 0, m_ns = 0, s_ns = 0, b_ns = 0;
       ccv_nnc_mps_consume_file_prof(&f_ns, &f_calls, &f_bytes);
+      ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit_prof(cache, &w_ns, &m_ns, &s_ns, &b_ns);
       const double wall_ms = std::chrono::duration<double, std::milli>(_at3 - abatch_start).count();
-      char pmsg[320];
+      const double out_ms = wall_ms - (ap_ms + apb_ms + aq_ms + aa_ms + ad_ms);
+      char pmsg[384];
       std::snprintf(pmsg, sizeof(pmsg),
-          "ANE-ONLY #%llu (flags=0x%llx preblit=%llu/168): wall=%.0fms | mmap=%.0fms(%llu,%.1fGB) quant=%.0fms ane_eval=%.0fms deq=%.0fms",
+          "ANE-ONLY #%llu (flags=0x%llx preblit=%llu/168): wall=%.0fms | mmap=%.0fms(%llu,%.1fGB) prep=%.0fms pb_wait=%.0fms(cv=%.0fms) q_wait=%.0fms ane=%.0fms deq=%.0fms out=%.0fms | pb(map=%.0fms surf=%.0fms blit=%.0fms)",
           (unsigned long long)++abatch, (unsigned long long)ccv_nnc_flags(), (unsigned long long)preblit_hits, wall_ms,
           f_ns * 1e-6, (unsigned long long)f_calls, f_bytes / 1e9,
-          aq_ms, aa_ms, ad_ms);
+          ap_ms, apb_ms, w_ns * 1e-6, aq_ms, aa_ms, ad_ms, out_ms,
+          m_ns * 1e-6, s_ns * 1e-6, b_ns * 1e-6);
       ccv_nnc_mfa_log_message(pmsg);
-      aq_ms = aa_ms = ad_ms = 0;
+      ap_ms = apb_ms = aq_ms = aa_ms = ad_ms = 0;
       acalls = 0;
       preblit_hits = 0;
       abatch_start = _at3;

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <mutex>
@@ -274,6 +275,8 @@ struct SharedScratch {
   uint32_t M = 0;
   uint32_t N = 0;
   uint32_t K = 0;
+  uint32_t weight_N = 0;
+  uint32_t weight_K = 0;
   int weight_slot = -1;
   size_t activation_surface_bytes = 0;
   size_t weight_surface_bytes = 0;
@@ -334,6 +337,8 @@ static void destroy_shared_scratch(SharedScratch* const scratch)
   scratch->M = 0;
   scratch->N = 0;
   scratch->K = 0;
+  scratch->weight_N = 0;
+  scratch->weight_K = 0;
   scratch->weight_slot = -1;
   scratch->activation_surface_bytes = 0;
   scratch->weight_surface_bytes = 0;
@@ -981,6 +986,7 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
   uint32_t preblit_N = 0;
   uint32_t preblit_K = 0;
   int preblit_slot = 1;
+  std::atomic<uint64_t> pb_wait_ns{0}, pb_map_ns{0}, pb_surf_ns{0}, pb_blit_ns{0};
 };
 
 struct ccv_nnc_mfa_ane_rowwise_coreml_program_s {
@@ -1048,7 +1054,9 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
   // Reserve the widest scale type so FP16, BF16, and FP32 transforms can share the shape cache.
   const size_t activation_scale_bytes = (size_t)padded_M * sizeof(float);
   SharedScratch& scratch = cache->scratch;
-  const bool scratch_shape_matches = (scratch.M == padded_M && scratch.N == N && scratch.K == K && scratch.weight_slot == cache->active_weight_slot);
+  const bool io_ok = (scratch.M == padded_M && scratch.N == N && scratch.K == K && scratch.activation_surface && scratch.output_surface && scratch.activation_surface_buffer && scratch.output_surface_buffer && scratch.activation_scales && scratch.activation_scale_capacity_bytes >= activation_scale_bytes);
+  const bool w_ok = (scratch.weight_N == N && scratch.weight_K == K && scratch.weight_slot == cache->active_weight_slot && scratch.weight_surface && scratch.weight_pixel_buffer && scratch.weight_surface_buffer);
+  const bool scratch_shape_matches = (io_ok && w_ok);
   if (scratch_shape_matches &&
       scratch.activation_surface && scratch.weight_surface && scratch.output_surface &&
       scratch.activation_surface_buffer && scratch.weight_surface_buffer &&
@@ -1057,21 +1065,19 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
     set_error(error_out, error_out_size, "");
     return 1;
   }
-  CachedSurface* const activation_surface_entry =
-      find_or_create_cached_surface(&cache->activation_surface_cache, cache->device, padded_M, K, MLMultiArrayDataTypeInt8, &error);
-  CachedSurface* const weight_surface_entry =
-      find_or_create_cached_surface(&cache->weight_surface_caches[cache->active_weight_slot], cache->device, K, N, MLMultiArrayDataTypeInt8, &error);
-  CachedSurface* const output_surface_entry =
-      find_or_create_cached_surface(&cache->output_surface_cache, cache->device, padded_M, N, MLMultiArrayDataTypeFloat16, &error);
-  scratch.activation_surface = activation_surface_entry ? activation_surface_entry->surface : nullptr;
-  scratch.weight_surface = weight_surface_entry ? weight_surface_entry->surface : nullptr;
-  scratch.output_surface = output_surface_entry ? output_surface_entry->surface : nullptr;
-  scratch.activation_pixel_buffer = activation_surface_entry ? activation_surface_entry->pixel_buffer : nullptr;
-  scratch.weight_pixel_buffer = weight_surface_entry ? weight_surface_entry->pixel_buffer : nullptr;
-  scratch.output_pixel_buffer = output_surface_entry ? output_surface_entry->pixel_buffer : nullptr;
-  scratch.activation_surface_buffer = activation_surface_entry ? activation_surface_entry->buffer : nullptr;
-  scratch.weight_surface_buffer = weight_surface_entry ? weight_surface_entry->buffer : nullptr;
-  scratch.output_surface_buffer = output_surface_entry ? output_surface_entry->buffer : nullptr;
+  if (!io_ok) {
+    CachedSurface* const a_e = find_or_create_cached_surface(&cache->activation_surface_cache, cache->device, padded_M, K, MLMultiArrayDataTypeInt8, &error);
+    CachedSurface* const o_e = find_or_create_cached_surface(&cache->output_surface_cache, cache->device, padded_M, N, MLMultiArrayDataTypeFloat16, &error);
+    scratch.activation_surface = a_e ? a_e->surface : nullptr; scratch.output_surface = o_e ? o_e->surface : nullptr;
+    scratch.activation_pixel_buffer = a_e ? a_e->pixel_buffer : nullptr; scratch.output_pixel_buffer = o_e ? o_e->pixel_buffer : nullptr;
+    scratch.activation_surface_buffer = a_e ? a_e->buffer : nullptr; scratch.output_surface_buffer = o_e ? o_e->buffer : nullptr;
+  }
+  if (!w_ok) {
+    CachedSurface* const w_e = find_or_create_cached_surface(&cache->weight_surface_caches[cache->active_weight_slot], cache->device, K, N, MLMultiArrayDataTypeInt8, &error);
+    scratch.weight_surface = w_e ? w_e->surface : nullptr; scratch.weight_pixel_buffer = w_e ? w_e->pixel_buffer : nullptr;
+    scratch.weight_surface_buffer = w_e ? w_e->buffer : nullptr;
+    scratch.weight_N = N; scratch.weight_K = K; scratch.weight_slot = cache->active_weight_slot;
+  }
   if (!scratch.activation_scales || scratch.activation_scale_capacity_bytes < activation_scale_bytes) {
     if (scratch.activation_scales) {
       scratch.activation_scales->release();
@@ -1084,7 +1090,6 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
   scratch.M = padded_M;
   scratch.N = N;
   scratch.K = K;
-  scratch.weight_slot = cache->active_weight_slot;
   scratch.activation_surface_bytes = activation_surface_bytes;
   scratch.weight_surface_bytes = weight_surface_bytes;
   scratch.output_surface_bytes = output_surface_bytes;
@@ -1104,6 +1109,53 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
   }
   set_error(error_out, error_out_size, "");
   return 1;
+}
+
+int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_io_scratch(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache, uint32_t padded_M, uint32_t N, uint32_t K, char* error_out, size_t error_out_size) {
+  std::string error;
+  if (!cache || !cache->device) { set_error(error_out, error_out_size, "ANE rowwise cache is not initialized"); return 0; }
+  const size_t activation_surface_bytes = (size_t)K * padded_M * sizeof(int8_t);
+  const size_t output_surface_bytes = (size_t)N * padded_M * sizeof(uint16_t);
+  const size_t activation_scale_bytes = (size_t)padded_M * sizeof(float);
+  SharedScratch& scratch = cache->scratch;
+  if (scratch.M == padded_M && scratch.N == N && scratch.K == K && scratch.activation_surface && scratch.output_surface && scratch.activation_surface_buffer && scratch.output_surface_buffer && scratch.activation_scales && scratch.activation_scale_capacity_bytes >= activation_scale_bytes) { set_error(error_out, error_out_size, ""); return 1; }
+  CachedSurface* const a_e = find_or_create_cached_surface(&cache->activation_surface_cache, cache->device, padded_M, K, MLMultiArrayDataTypeInt8, &error);
+  CachedSurface* const o_e = find_or_create_cached_surface(&cache->output_surface_cache, cache->device, padded_M, N, MLMultiArrayDataTypeFloat16, &error);
+  scratch.activation_surface = a_e ? a_e->surface : nullptr; scratch.output_surface = o_e ? o_e->surface : nullptr;
+  scratch.activation_pixel_buffer = a_e ? a_e->pixel_buffer : nullptr; scratch.output_pixel_buffer = o_e ? o_e->pixel_buffer : nullptr;
+  scratch.activation_surface_buffer = a_e ? a_e->buffer : nullptr; scratch.output_surface_buffer = o_e ? o_e->buffer : nullptr;
+  if (!scratch.activation_scales || scratch.activation_scale_capacity_bytes < activation_scale_bytes) {
+    if (scratch.activation_scales) { scratch.activation_scales->release(); scratch.activation_scales = nullptr; }
+    const size_t aligned = align_up(activation_scale_bytes, kANEScratchBufferAlignment);
+    scratch.activation_scales = cache->device->newBuffer(aligned, kSharedResourceOptions);
+    scratch.activation_scale_capacity_bytes = scratch.activation_scales ? aligned : 0;
+  }
+  scratch.M = padded_M; scratch.N = N; scratch.K = K;
+  scratch.activation_surface_bytes = activation_surface_bytes; scratch.output_surface_bytes = output_surface_bytes; scratch.activation_scale_bytes = activation_scale_bytes;
+  if (!scratch.activation_surface || !scratch.output_surface || !scratch.activation_surface_buffer || !scratch.output_surface_buffer || !scratch.activation_scales) {
+    if (error.empty()) error = "failed to allocate CoreML rowwise io scratch";
+    destroy_surface_cache(&cache->activation_surface_cache); destroy_surface_cache(&cache->weight_surface_caches[0]); destroy_surface_cache(&cache->weight_surface_caches[1]); destroy_surface_cache(&cache->output_surface_cache); destroy_shared_scratch(&scratch);
+    set_error(error_out, error_out_size, error); return 0;
+  }
+  set_error(error_out, error_out_size, ""); return 1;
+}
+
+int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_weight_scratch(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache, uint32_t N, uint32_t K, char* error_out, size_t error_out_size) {
+  std::string error;
+  if (!cache || !cache->device) { set_error(error_out, error_out_size, "ANE rowwise cache is not initialized"); return 0; }
+  SharedScratch& scratch = cache->scratch;
+  if (scratch.weight_N == N && scratch.weight_K == K && scratch.weight_slot == cache->active_weight_slot && scratch.weight_surface && scratch.weight_pixel_buffer && scratch.weight_surface_buffer) { set_error(error_out, error_out_size, ""); return 1; }
+  CachedSurface* const w_e = find_or_create_cached_surface(&cache->weight_surface_caches[cache->active_weight_slot], cache->device, K, N, MLMultiArrayDataTypeInt8, &error);
+  scratch.weight_surface = w_e ? w_e->surface : nullptr; scratch.weight_pixel_buffer = w_e ? w_e->pixel_buffer : nullptr; scratch.weight_surface_buffer = w_e ? w_e->buffer : nullptr;
+  scratch.weight_N = N; scratch.weight_K = K; scratch.weight_slot = cache->active_weight_slot; scratch.weight_surface_bytes = (size_t)N * K * sizeof(int8_t);
+  if (!scratch.weight_surface || !scratch.weight_pixel_buffer || !scratch.weight_surface_buffer) {
+    if (error.empty()) error = "failed to allocate CoreML rowwise weight scratch";
+    destroy_surface_cache(&cache->activation_surface_cache); destroy_surface_cache(&cache->weight_surface_caches[0]); destroy_surface_cache(&cache->weight_surface_caches[1]); destroy_surface_cache(&cache->output_surface_cache); destroy_shared_scratch(&scratch);
+    set_error(error_out, error_out_size, error); return 0;
+  }
+  set_error(error_out, error_out_size, ""); return 1;
 }
 
 mtl_buffer_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_surface_buffer(
@@ -1280,8 +1332,11 @@ int ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(
 {
   if (!cache)
     return 0;
+  const auto _wt0 = std::chrono::steady_clock::now();
   std::unique_lock<std::mutex> lk(cache->preblit_mutex);
   cache->preblit_cv.wait(lk, [&]() { return !cache->preblit_inflight; });
+  const auto _wt1 = std::chrono::steady_clock::now();
+  cache->pb_wait_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_wt1 - _wt0).count(), std::memory_order_relaxed);
   const bool hit =
       cache->preblit_ready &&
       fd >= 0 &&
@@ -1321,6 +1376,8 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
   dispatch_async(cache->preblit_cpu_queue, ^{
     bool ok = false;
     @autoreleasepool {
+      const auto _pt0 = std::chrono::steady_clock::now();
+      auto _pt1 = _pt0, _pt2 = _pt0;
       const size_t weight_bytes = (size_t)N * K * sizeof(int8_t);
       const off_t page_mask = (off_t)(vm_page_size - 1);
       const off_t aligned_off = file_offset & ~page_mask;
@@ -1336,10 +1393,14 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
                                                    deallocator:^(void* p, NSUInteger l) {
                                                      munmap(p, l);
                                                    }];
+        _pt1 = std::chrono::steady_clock::now();
+        cache->pb_map_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt1 - _pt0).count(), std::memory_order_relaxed);
         if (src) {
           std::string err;
           CachedSurface* const dst = find_or_create_cached_surface(
               &cache->weight_surface_caches[slot], cache->device, K, N, MLMultiArrayDataTypeInt8, &err);
+          _pt2 = std::chrono::steady_clock::now();
+          cache->pb_surf_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt2 - _pt1).count(), std::memory_order_relaxed);
           if (dst && dst->buffer) {
             id<MTLCommandBuffer> const cb = [cache->preblit_mtl_queue commandBuffer];
             id<MTLBlitCommandEncoder> const blit = [cb blitCommandEncoder];
@@ -1356,6 +1417,8 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
             }
           }
           [src release];
+          const auto _pt3 = std::chrono::steady_clock::now();
+          cache->pb_blit_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt3 - _pt2).count(), std::memory_order_relaxed);
         } else {
           munmap(bufptr, map_len);
         }
@@ -1370,6 +1433,16 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
   });
 }
 
+void ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit_prof(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
+    uint64_t* wait_ns_out, uint64_t* map_ns_out, uint64_t* surf_ns_out, uint64_t* blit_ns_out) {
+  if (!cache) return;
+  if (wait_ns_out) *wait_ns_out = cache->pb_wait_ns.exchange(0, std::memory_order_relaxed);
+  if (map_ns_out) *map_ns_out = cache->pb_map_ns.exchange(0, std::memory_order_relaxed);
+  if (surf_ns_out) *surf_ns_out = cache->pb_surf_ns.exchange(0, std::memory_order_relaxed);
+  if (blit_ns_out) *blit_ns_out = cache->pb_blit_ns.exchange(0, std::memory_order_relaxed);
+}
+
 int ccv_nnc_mfa_ane_rowwise_coreml_append_weight_upload(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
     mtl_command_batch_t* command_batch,
@@ -1379,13 +1452,15 @@ int ccv_nnc_mfa_ane_rowwise_coreml_append_weight_upload(
     char* error_out,
     size_t error_out_size)
 {
-  if (!cache || !command_batch || !command_batch->commandBuffer || !command_batch->commandEncoder || !weight ||
+  if (!cache || !command_batch || !command_batch->commandBuffer || !weight ||
       !cache->scratch.weight_surface_buffer) {
     set_error(error_out, error_out_size, "failed to append weight upload to quantize command batch");
     return 0;
   }
-  command_batch->commandEncoder->endEncoding();
-  command_batch->commandEncoder = nullptr;
+  if (command_batch->commandEncoder) {
+    command_batch->commandEncoder->endEncoding();
+    command_batch->commandEncoder = nullptr;
+  }
   id<MTLBlitCommandEncoder> const blit_encoder =
       [bridge_command_buffer(command_batch->commandBuffer) blitCommandEncoder];
   if (!blit_encoder) {
@@ -1503,14 +1578,14 @@ int ccv_nnc_mfa_ane_rowwise_fast_fence_cpu_wait(
   return 1;
 }
 
-static mtl_command_buffer_t* ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait(
+mtl_command_buffer_t* ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait(
     ccv_nnc_stream_context_t* stream_context,
     mtl_command_batch_t* command_batch,
     int use_mps_wrapper,
     char* error_out,
     size_t error_out_size);
 
-static int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(
+int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(
     mtl_command_buffer_t* command_buffer_handle,
     char* error_out,
     size_t error_out_size);
@@ -1537,7 +1612,7 @@ int ccv_nnc_mfa_ane_rowwise_finish_command_batch_and_wait(
       error_out_size);
 }
 
-static mtl_command_buffer_t* ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait(
+mtl_command_buffer_t* ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait(
     ccv_nnc_stream_context_t* stream_context,
     mtl_command_batch_t* command_batch,
     int use_mps_wrapper,
@@ -1565,7 +1640,7 @@ static mtl_command_buffer_t* ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wa
   return (mtl_command_buffer_t*)(void*)command_buffer;
 }
 
-static int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(
+int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(
     mtl_command_buffer_t* command_buffer_handle,
     char* error_out,
     size_t error_out_size)
