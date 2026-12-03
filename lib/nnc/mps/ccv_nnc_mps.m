@@ -893,6 +893,27 @@ id<MTLBuffer> mpgetbuffer(const ccv_nnc_tensor_t* const tensor)
         return (id<MTLBuffer>)obj;
 }
 
+int ccv_nnc_mps_file_backed_info(const ccv_nnc_tensor_t* const tensor, int* const fd_out, off_t* const offset_out, size_t* const size_out)
+{
+        ccv_nnc_mps_file_backed_region_t region = {};
+        if (!ccv_nnc_mps_file_backed_region(tensor, &region) || !region.path)
+                return 0;
+        int should_close = 0;
+        const int fd = _ccv_nnc_mps_cached_open_rdonly(region.path.UTF8String, &should_close);
+        if (fd < 0 || should_close) {
+                if (fd >= 0 && should_close)
+                        close(fd);
+                return 0;
+        }
+        if (fd_out)
+                *fd_out = fd;
+        if (offset_out)
+                *offset_out = region.offset;
+        if (size_out)
+                *size_out = region.size;
+        return 1;
+}
+
 off_t mpgetoffset(const ccv_nnc_tensor_t* const tensor)
 {
 	return tensor->dataof;

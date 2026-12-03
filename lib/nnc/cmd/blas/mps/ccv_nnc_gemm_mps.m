@@ -644,7 +644,16 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				b->dataof,
 				bias ? bias->dataof : 0,
 			};
-			if (ccv_nnc_mfa_run_ane_rowwise_gemm(context, params, tensors, tensor_offsets, stream_context))
+			int _w_fd = -1;
+			off_t _w_off = 0;
+			size_t _w_sz = 0;
+			const int _has_fb = !w_8i_rowwise_x_format &&
+				ccv_nnc_mps_file_backed_info((ccv_nnc_tensor_t*)w, &_w_fd, &_w_off, &_w_sz) &&
+				_w_sz >= (size_t)params.N * params.K;
+			const int _ane_ok = _has_fb ?
+				ccv_nnc_mfa_run_ane_rowwise_gemm_preblit(context, params, tensors, tensor_offsets, stream_context, _w_fd, (int64_t)_w_off) :
+				ccv_nnc_mfa_run_ane_rowwise_gemm(context, params, tensors, tensor_offsets, stream_context);
+			if (_ane_ok)
 			{
 				if (METAL_LOG_LEVEL(context) >= 1)
 					ccv_nnc_mfa_log_message("Using ANE rowwise GEMM.");

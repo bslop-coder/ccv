@@ -41,6 +41,14 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
     mtl_buffer_t** tensors,
     size_t* tensor_offsets,
     ccv_nnc_stream_context_t* stream_context);
+int ccv_nnc_mfa_run_ane_rowwise_gemm_preblit(
+    ccv_nnc_mfa_context_t* context,
+    ccv_nnc_mfa_ane_rowwise_gemm_params_t params,
+    mtl_buffer_t** tensors,
+    size_t* tensor_offsets,
+    ccv_nnc_stream_context_t* stream_context,
+    int fd,
+    int64_t file_offset);
 // Runs ane_rows rows of each batch on the ANE, and the rest on the GPU.
 // Returns 1 on success, 0 if nothing was encoded, or -1 if a failure followed
 // encoding.

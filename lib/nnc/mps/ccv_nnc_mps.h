@@ -101,6 +101,7 @@ off_t mpgetoffset(const ccv_nnc_tensor_t* const tensor);
 id<MTLBuffer> mpgetbuffer(const ccv_nnc_tensor_t* const tensor);
 /** Returns 1 for an on-demand file-backed tensor and 0 for any other tensor. */
 int ccv_nnc_mps_file_backed_region(const ccv_nnc_tensor_t* tensor, ccv_nnc_mps_file_backed_region_t* region);
+int ccv_nnc_mps_file_backed_info(const ccv_nnc_tensor_t* const tensor, int* const fd_out, off_t* const offset_out, size_t* const size_out);
 id<MTLDevice> ccv_nnc_default_device(void);
 /** Keeps buffers resident on the GPU across command buffers, in one residency set the default queue
  * holds (a queue takes at most 32 sets). Returns 1 when added, 0 where residency sets are unavailable. */

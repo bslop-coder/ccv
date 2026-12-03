@@ -391,7 +391,8 @@ static bool run_quantize_activation(
     const size_t weight_offset,
     ccv_nnc_stream_context_t* const stream_context,
     std::string* const error_out,
-    const uint32_t prep_fence_value = 0)
+    const uint32_t prep_fence_value = 0,
+    const bool skip_weight_upload = false)
 {
   auto* const kernel = transform_pipeline->kernel;
   const uint32_t program_M = ccv_nnc_mfa_ane_rowwise_coreml_program_M(program);
@@ -428,7 +429,7 @@ static bool run_quantize_activation(
     command_batch->finishCommand(encoder);
   }
   char error_buffer[1024] = {};
-  const int weight_upload_ok = ccv_nnc_mfa_ane_rowwise_coreml_append_weight_upload(
+  const int weight_upload_ok = skip_weight_upload ? 1 : ccv_nnc_mfa_ane_rowwise_coreml_append_weight_upload(
       cache,
       command_batch,
       weight,
@@ -1226,12 +1227,14 @@ size_t ccv_nnc_mfa_ane_na_rowwise_split_gemm_reserved_scratch_size(
   return activation_quant_layout(params).scratch_bytes;
 }
 
-int ccv_nnc_mfa_run_ane_rowwise_gemm(
+static int run_ane_rowwise_gemm_impl(
     ccv_nnc_mfa_context_t* const context,
     ccv_nnc_mfa_ane_rowwise_gemm_params_t params,
     mtl_buffer_t** tensors,
     size_t* tensor_offsets,
-    ccv_nnc_stream_context_t* const stream_context)
+    ccv_nnc_stream_context_t* const stream_context,
+    int fd,
+    int64_t file_offset)
 {
   CCV_NNC_MFA_PRECONDITION(context != nullptr);
   CCV_NNC_MFA_PRECONDITION(tensors != nullptr);
@@ -1243,6 +1246,57 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
   if (!cache) {
     log_ane_rowwise_error(context, error);
     return 0;
+  }
+  const bool skip_weight_upload =
+      (ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(cache, fd, (off_t)file_offset, params.N, params.K) != 0);
+  struct PreblitSeqItem {
+    int fd;
+    int64_t file_offset;
+    uint32_t N;
+    uint32_t K;
+  };
+  bool has_next = false;
+  PreblitSeqItem next_item = { -1, 0, 0, 0 };
+  if (fd >= 0) {
+    static std::mutex seq_mtx;
+    static PreblitSeqItem seq[2048];
+    static int seq_count = 0;
+    static int cursor = -1;
+    std::lock_guard<std::mutex> lk(seq_mtx);
+    int match = -1;
+    if (cursor >= 0) {
+      for (int p = 1; p <= 4 && cursor + p < seq_count; ++p) {
+        const auto& e = seq[cursor + p];
+        if (e.fd == fd && e.file_offset == file_offset && e.N == params.N && e.K == params.K) {
+          match = cursor + p;
+          break;
+        }
+      }
+    }
+    if (match < 0) {
+      for (int i = 0; i < seq_count; ++i) {
+        const auto& e = seq[i];
+        if (e.fd == fd && e.file_offset == file_offset && e.N == params.N && e.K == params.K) {
+          match = i;
+          break;
+        }
+      }
+    }
+    if (match < 0) {
+      if (seq_count >= 2048) {
+        seq_count = 0;
+        cursor = -1;
+      }
+      seq[seq_count++] = PreblitSeqItem { fd, file_offset, params.N, params.K };
+      cursor = seq_count - 1;
+    } else {
+      cursor = match;
+      if (seq_count > 1) {
+        const int next_idx = (match + 1 < seq_count) ? (match + 1) : 0;
+        next_item = seq[next_idx];
+        has_next = (next_item.fd != fd || next_item.file_offset != file_offset);
+      }
+    }
   }
   if (!ensure_shared_scratch(cache, params, &error)) {
     log_ane_rowwise_error(context, error);
@@ -1269,12 +1323,14 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
   const size_t weight_scale_offset = tensor_offsets[1] + rowwise_8i_scale_offset(params.N, params.K);
   const size_t bias_offset = params.fused_bias ? tensor_offsets[3] : 0;
   const auto _at0 = std::chrono::steady_clock::now();
-  if (!run_quantize_activation(cache, transform_pipeline, program, activation, tensor_offsets[0], weight, tensor_offsets[1], stream_context, &error)) {
+  if (!run_quantize_activation(cache, transform_pipeline, program, activation, tensor_offsets[0], weight, tensor_offsets[1], stream_context, &error, 0, skip_weight_upload)) {
     ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
     log_ane_rowwise_error(context, error);
     return 0;
   }
   const auto _at1 = std::chrono::steady_clock::now();
+  if (has_next)
+    ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(cache, next_item.fd, (off_t)next_item.file_offset, next_item.N, next_item.K);
   if (!evaluate_program(cache, program, &error)) {
     ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
     log_ane_rowwise_error(context, error);
@@ -1305,7 +1361,7 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
   if (METAL_LOG_LEVEL(context) >= 1) {
     static std::mutex ane_prof_mtx;
     static double aq_ms = 0, aa_ms = 0, ad_ms = 0;
-    static uint64_t acalls = 0, abatch = 0;
+    static uint64_t acalls = 0, abatch = 0, preblit_hits = 0;
     static bool abatch_started = false;
     static auto abatch_start = _at0;
     std::lock_guard<std::mutex> lk(ane_prof_mtx);
@@ -1316,6 +1372,8 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
     aq_ms += std::chrono::duration<double, std::milli>(_at1 - _at0).count();
     aa_ms += std::chrono::duration<double, std::milli>(_at2 - _at1).count();
     ad_ms += std::chrono::duration<double, std::milli>(_at3 - _at2).count();
+    if (skip_weight_upload)
+      preblit_hits++;
     acalls++;
     if (acalls >= 168) {
       uint64_t f_ns = 0, f_calls = 0, f_bytes = 0;
@@ -1323,19 +1381,43 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
       const double wall_ms = std::chrono::duration<double, std::milli>(_at3 - abatch_start).count();
       char pmsg[320];
       std::snprintf(pmsg, sizeof(pmsg),
-          "ANE-ONLY #%llu (flags=0x%llx): wall=%.0fms | mmap=%.0fms(%llu,%.1fGB) quant=%.0fms ane_eval=%.0fms deq=%.0fms",
-          (unsigned long long)++abatch, (unsigned long long)ccv_nnc_flags(), wall_ms,
+          "ANE-ONLY #%llu (flags=0x%llx preblit=%llu/168): wall=%.0fms | mmap=%.0fms(%llu,%.1fGB) quant=%.0fms ane_eval=%.0fms deq=%.0fms",
+          (unsigned long long)++abatch, (unsigned long long)ccv_nnc_flags(), (unsigned long long)preblit_hits, wall_ms,
           f_ns * 1e-6, (unsigned long long)f_calls, f_bytes / 1e9,
           aq_ms, aa_ms, ad_ms);
       ccv_nnc_mfa_log_message(pmsg);
       aq_ms = aa_ms = ad_ms = 0;
       acalls = 0;
+      preblit_hits = 0;
       abatch_start = _at3;
     }
   }
 #endif
   ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
   return 1;
+}
+
+
+int ccv_nnc_mfa_run_ane_rowwise_gemm(
+    ccv_nnc_mfa_context_t* const context,
+    ccv_nnc_mfa_ane_rowwise_gemm_params_t params,
+    mtl_buffer_t** tensors,
+    size_t* tensor_offsets,
+    ccv_nnc_stream_context_t* const stream_context)
+{
+  return run_ane_rowwise_gemm_impl(context, params, tensors, tensor_offsets, stream_context, -1, 0);
+}
+
+int ccv_nnc_mfa_run_ane_rowwise_gemm_preblit(
+    ccv_nnc_mfa_context_t* const context,
+    ccv_nnc_mfa_ane_rowwise_gemm_params_t params,
+    mtl_buffer_t** tensors,
+    size_t* tensor_offsets,
+    ccv_nnc_stream_context_t* const stream_context,
+    int fd,
+    int64_t file_offset)
+{
+  return run_ane_rowwise_gemm_impl(context, params, tensors, tensor_offsets, stream_context, fd, file_offset);
 }
 
 int ccv_nnc_mfa_run_ane_na_rowwise_split_gemm(

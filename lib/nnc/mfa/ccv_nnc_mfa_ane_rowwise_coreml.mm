@@ -16,6 +16,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <sys/mman.h>
+#include <mach/vm_page_size.h>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -270,6 +274,7 @@ struct SharedScratch {
   uint32_t M = 0;
   uint32_t N = 0;
   uint32_t K = 0;
+  int weight_slot = -1;
   size_t activation_surface_bytes = 0;
   size_t weight_surface_bytes = 0;
   size_t output_surface_bytes = 0;
@@ -329,6 +334,7 @@ static void destroy_shared_scratch(SharedScratch* const scratch)
   scratch->M = 0;
   scratch->N = 0;
   scratch->K = 0;
+  scratch->weight_slot = -1;
   scratch->activation_surface_bytes = 0;
   scratch->weight_surface_bytes = 0;
   scratch->output_surface_bytes = 0;
@@ -957,13 +963,24 @@ static std::unique_ptr<CompiledProgram> compile_program(
 
 struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
   mtl_device_t* device = nullptr;
-  // Scope compiled CoreML models to the MFA context so graph GC can release them.
   ProgramCache program_cache;
   SharedScratch scratch;
   FastFence fast_fence;
   SurfaceCache activation_surface_cache;
-  SurfaceCache weight_surface_cache;
+  SurfaceCache weight_surface_caches[2];
   SurfaceCache output_surface_cache;
+  int active_weight_slot = 0;
+  std::mutex preblit_mutex;
+  std::condition_variable preblit_cv;
+  dispatch_queue_t preblit_cpu_queue = nullptr;
+  id<MTLCommandQueue> preblit_mtl_queue = nil;
+  bool preblit_inflight = false;
+  bool preblit_ready = false;
+  int preblit_fd = -1;
+  off_t preblit_file_offset = 0;
+  uint32_t preblit_N = 0;
+  uint32_t preblit_K = 0;
+  int preblit_slot = 1;
 };
 
 struct ccv_nnc_mfa_ane_rowwise_coreml_program_s {
@@ -977,8 +994,12 @@ ccv_nnc_mfa_ane_rowwise_coreml_cache_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_cre
   auto* const cache = new ccv_nnc_mfa_ane_rowwise_coreml_cache_t();
   cache->device = device;
   cache->activation_surface_cache.limit_bytes = kANEActivationSurfaceCacheLimitBytes;
-  cache->weight_surface_cache.limit_bytes = kANEWeightSurfaceCacheLimitBytes;
+  cache->weight_surface_caches[0].limit_bytes = kANEWeightSurfaceCacheLimitBytes;
+  cache->weight_surface_caches[1].limit_bytes = kANEWeightSurfaceCacheLimitBytes;
   cache->output_surface_cache.limit_bytes = kANEOutputSurfaceCacheLimitBytes;
+  dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+  cache->preblit_cpu_queue = dispatch_queue_create("com.ccv.ane.preblit", attr);
+  cache->preblit_mtl_queue = [(__bridge id<MTLDevice>)(void*)device newCommandQueue];
   return cache;
 }
 
@@ -986,11 +1007,24 @@ void ccv_nnc_mfa_ane_rowwise_coreml_cache_destroy(ccv_nnc_mfa_ane_rowwise_coreml
 {
   if (!cache)
     return;
+  {
+    std::unique_lock<std::mutex> lk(cache->preblit_mutex);
+    cache->preblit_cv.wait(lk, [&]() { return !cache->preblit_inflight; });
+  }
+  if (cache->preblit_cpu_queue) {
+    dispatch_release(cache->preblit_cpu_queue);
+    cache->preblit_cpu_queue = nullptr;
+  }
+  if (cache->preblit_mtl_queue) {
+    [cache->preblit_mtl_queue release];
+    cache->preblit_mtl_queue = nil;
+  }
   cache->program_cache.clear();
   destroy_shared_scratch(&cache->scratch);
   destroy_fast_fence(&cache->fast_fence);
   destroy_surface_cache(&cache->activation_surface_cache);
-  destroy_surface_cache(&cache->weight_surface_cache);
+  destroy_surface_cache(&cache->weight_surface_caches[0]);
+  destroy_surface_cache(&cache->weight_surface_caches[1]);
   destroy_surface_cache(&cache->output_surface_cache);
   delete cache;
 }
@@ -1014,7 +1048,7 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
   // Reserve the widest scale type so FP16, BF16, and FP32 transforms can share the shape cache.
   const size_t activation_scale_bytes = (size_t)padded_M * sizeof(float);
   SharedScratch& scratch = cache->scratch;
-  const bool scratch_shape_matches = (scratch.M == padded_M && scratch.N == N && scratch.K == K);
+  const bool scratch_shape_matches = (scratch.M == padded_M && scratch.N == N && scratch.K == K && scratch.weight_slot == cache->active_weight_slot);
   if (scratch_shape_matches &&
       scratch.activation_surface && scratch.weight_surface && scratch.output_surface &&
       scratch.activation_surface_buffer && scratch.weight_surface_buffer &&
@@ -1026,7 +1060,7 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
   CachedSurface* const activation_surface_entry =
       find_or_create_cached_surface(&cache->activation_surface_cache, cache->device, padded_M, K, MLMultiArrayDataTypeInt8, &error);
   CachedSurface* const weight_surface_entry =
-      find_or_create_cached_surface(&cache->weight_surface_cache, cache->device, K, N, MLMultiArrayDataTypeInt8, &error);
+      find_or_create_cached_surface(&cache->weight_surface_caches[cache->active_weight_slot], cache->device, K, N, MLMultiArrayDataTypeInt8, &error);
   CachedSurface* const output_surface_entry =
       find_or_create_cached_surface(&cache->output_surface_cache, cache->device, padded_M, N, MLMultiArrayDataTypeFloat16, &error);
   scratch.activation_surface = activation_surface_entry ? activation_surface_entry->surface : nullptr;
@@ -1050,6 +1084,7 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
   scratch.M = padded_M;
   scratch.N = N;
   scratch.K = K;
+  scratch.weight_slot = cache->active_weight_slot;
   scratch.activation_surface_bytes = activation_surface_bytes;
   scratch.weight_surface_bytes = weight_surface_bytes;
   scratch.output_surface_bytes = output_surface_bytes;
@@ -1060,7 +1095,8 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
     if (error.empty())
       error = "failed to allocate CoreML rowwise scratch";
     destroy_surface_cache(&cache->activation_surface_cache);
-    destroy_surface_cache(&cache->weight_surface_cache);
+    destroy_surface_cache(&cache->weight_surface_caches[0]);
+    destroy_surface_cache(&cache->weight_surface_caches[1]);
     destroy_surface_cache(&cache->output_surface_cache);
     destroy_shared_scratch(&scratch);
     set_error(error_out, error_out_size, error);
@@ -1233,6 +1269,105 @@ int ccv_nnc_mfa_ane_rowwise_coreml_evaluate(
   }
   set_error(error_out, error_out_size, "");
   return 1;
+}
+
+int ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
+    int fd,
+    off_t file_offset,
+    uint32_t N,
+    uint32_t K)
+{
+  if (!cache)
+    return 0;
+  std::unique_lock<std::mutex> lk(cache->preblit_mutex);
+  cache->preblit_cv.wait(lk, [&]() { return !cache->preblit_inflight; });
+  const bool hit =
+      cache->preblit_ready &&
+      fd >= 0 &&
+      cache->preblit_fd == fd &&
+      cache->preblit_file_offset == file_offset &&
+      cache->preblit_N == N &&
+      cache->preblit_K == K;
+  cache->preblit_ready = false;
+  if (hit)
+    cache->active_weight_slot = cache->preblit_slot;
+  return hit ? 1 : 0;
+}
+
+void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
+    int fd,
+    off_t file_offset,
+    uint32_t N,
+    uint32_t K)
+{
+  if (!cache || fd < 0 || !N || !K || !cache->preblit_cpu_queue || !cache->preblit_mtl_queue || !cache->device)
+    return;
+  int slot = 0;
+  {
+    std::lock_guard<std::mutex> lk(cache->preblit_mutex);
+    if (cache->preblit_inflight)
+      return;
+    slot = cache->active_weight_slot ^ 1;
+    cache->preblit_inflight = true;
+    cache->preblit_ready = false;
+    cache->preblit_fd = fd;
+    cache->preblit_file_offset = file_offset;
+    cache->preblit_N = N;
+    cache->preblit_K = K;
+    cache->preblit_slot = slot;
+  }
+  dispatch_async(cache->preblit_cpu_queue, ^{
+    bool ok = false;
+    @autoreleasepool {
+      const size_t weight_bytes = (size_t)N * K * sizeof(int8_t);
+      const off_t page_mask = (off_t)(vm_page_size - 1);
+      const off_t aligned_off = file_offset & ~page_mask;
+      const size_t delta = (size_t)(file_offset - aligned_off);
+      const size_t map_len = ((delta + weight_bytes + (size_t)page_mask) & ~(size_t)page_mask);
+      void* const bufptr = mmap(0, map_len, PROT_READ, MAP_PRIVATE, fd, aligned_off);
+      if (bufptr != MAP_FAILED) {
+        madvise(bufptr, map_len, MADV_SEQUENTIAL | MADV_WILLNEED);
+        id<MTLDevice> const dev = (__bridge id<MTLDevice>)(void*)cache->device;
+        id<MTLBuffer> const src = [dev newBufferWithBytesNoCopy:bufptr
+                                                        length:map_len
+                                                       options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared
+                                                   deallocator:^(void* p, NSUInteger l) {
+                                                     munmap(p, l);
+                                                   }];
+        if (src) {
+          std::string err;
+          CachedSurface* const dst = find_or_create_cached_surface(
+              &cache->weight_surface_caches[slot], cache->device, K, N, MLMultiArrayDataTypeInt8, &err);
+          if (dst && dst->buffer) {
+            id<MTLCommandBuffer> const cb = [cache->preblit_mtl_queue commandBuffer];
+            id<MTLBlitCommandEncoder> const blit = [cb blitCommandEncoder];
+            if (cb && blit) {
+              [blit copyFromBuffer:src
+                      sourceOffset:delta
+                          toBuffer:(__bridge id<MTLBuffer>)(void*)dst->buffer
+                 destinationOffset:0
+                              size:weight_bytes];
+              [blit endEncoding];
+              [cb commit];
+              [cb waitUntilCompleted];
+              ok = (cb.status == MTLCommandBufferStatusCompleted);
+            }
+          }
+          [src release];
+        } else {
+          munmap(bufptr, map_len);
+        }
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lk(cache->preblit_mutex);
+      cache->preblit_ready = ok;
+      cache->preblit_inflight = false;
+    }
+    cache->preblit_cv.notify_all();
+  });
 }
 
 int ccv_nnc_mfa_ane_rowwise_coreml_append_weight_upload(
