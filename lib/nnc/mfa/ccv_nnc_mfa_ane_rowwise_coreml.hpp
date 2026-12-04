@@ -38,6 +38,8 @@ mtl_buffer_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_output_surface_buffer(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache);
 mtl_buffer_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_scales_buffer(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache);
+mtl_buffer_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_weight_scales_buffer(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache);
 
 ccv_nnc_mfa_ane_rowwise_coreml_program_t* ccv_nnc_mfa_ane_rowwise_coreml_find_or_create_program(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
@@ -71,15 +73,15 @@ int ccv_nnc_mfa_ane_rowwise_coreml_append_weight_upload(
     char* error_out,
     size_t error_out_size);
 
+int ccv_nnc_mfa_ane_rowwise_coreml_has_preblit(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
+    int fd, off_t file_offset, uint32_t N, uint32_t K, size_t scale_offset, size_t scale_bytes);
 int ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
-    int fd,
-    off_t file_offset,
-    uint32_t N,
-    uint32_t K);
+    int fd, off_t file_offset, uint32_t N, uint32_t K, size_t scale_offset, size_t scale_bytes);
 void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
-    int fd, off_t file_offset, uint32_t N, uint32_t K);
+    int fd, off_t file_offset, uint32_t N, uint32_t K, size_t scale_offset, size_t scale_bytes);
 void ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit_prof(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
     uint64_t* wait_ns_out, uint64_t* map_ns_out, uint64_t* surf_ns_out, uint64_t* blit_ns_out);
@@ -108,6 +110,8 @@ int ccv_nnc_mfa_ane_rowwise_fast_fence_cpu_wait(
 mtl_command_buffer_t* ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait(
     ccv_nnc_stream_context_t* stream_context, mtl_command_batch_t* command_batch,
     int use_mps_wrapper, char* error_out, size_t error_out_size);
+int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer_prof(
+    mtl_command_buffer_t* command_buffer_handle, uint64_t* gpu_ns_out, char* error_out, size_t error_out_size);
 int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(
     mtl_command_buffer_t* command_buffer_handle, char* error_out, size_t error_out_size);
 int ccv_nnc_mfa_ane_rowwise_finish_command_batch_and_wait(

@@ -619,7 +619,17 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				.batch_stride_c = b_batch_size > 1 ? (uint32_t)ccv_max(b_batch_stride, b_rows * b_cols) : 0,
 			};
 			const size_t scratch_offset = ccv_nnc_mfa_ane_rowwise_gemm_reserved_scratch_size(params);
-			mtl_buffer_t* w_data = mpgetbuffer((ccv_nnc_tensor_t*)w);
+			int _w_fd = -1;
+			off_t _w_off = 0;
+			size_t _w_sz = 0;
+			const size_t _w_scale_bytes = (size_t)params.N * (mtl_data_type == 3 ? sizeof(float) : sizeof(uint16_t));
+			const size_t _w_scale_off = ((size_t)params.N * params.K + 127) & ~(size_t)127;
+			const int _has_fb = !w_8i_rowwise_x_format &&
+				ccv_nnc_mps_file_backed_info((ccv_nnc_tensor_t*)w, &_w_fd, &_w_off, &_w_sz) &&
+				_w_sz >= _w_scale_off + _w_scale_bytes;
+			const int _skip_mpget = _has_fb &&
+				ccv_nnc_mfa_ane_rowwise_preblit_matches(context, _w_fd, (int64_t)_w_off, params.N, params.K, mtl_data_type);
+			mtl_buffer_t* w_data = _skip_mpget ? nil : mpgetbuffer((ccv_nnc_tensor_t*)w);
 			size_t w_dataof = w->dataof;
 			if (w_8i_rowwise_x_format)
 			{
@@ -644,15 +654,14 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				b->dataof,
 				bias ? bias->dataof : 0,
 			};
-			int _w_fd = -1;
-			off_t _w_off = 0;
-			size_t _w_sz = 0;
-			const int _has_fb = !w_8i_rowwise_x_format &&
-				ccv_nnc_mps_file_backed_info((ccv_nnc_tensor_t*)w, &_w_fd, &_w_off, &_w_sz) &&
-				_w_sz >= (size_t)params.N * params.K;
-			const int _ane_ok = _has_fb ?
+			int _ane_ok = _has_fb ?
 				ccv_nnc_mfa_run_ane_rowwise_gemm_preblit(context, params, tensors, tensor_offsets, stream_context, _w_fd, (int64_t)_w_off) :
 				ccv_nnc_mfa_run_ane_rowwise_gemm(context, params, tensors, tensor_offsets, stream_context);
+			if (!_ane_ok && _skip_mpget)
+			{
+				tensors[1] = mpgetbuffer((ccv_nnc_tensor_t*)w);
+				_ane_ok = ccv_nnc_mfa_run_ane_rowwise_gemm(context, params, tensors, tensor_offsets, stream_context);
+			}
 			if (_ane_ok)
 			{
 				if (METAL_LOG_LEVEL(context) >= 1)

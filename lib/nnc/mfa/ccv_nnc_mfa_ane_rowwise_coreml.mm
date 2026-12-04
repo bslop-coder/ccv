@@ -990,8 +990,12 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
   uint32_t preblit_K = 0;
   int preblit_slot = 1;
   std::atomic<uint64_t> pb_wait_ns{0}, pb_map_ns{0}, pb_surf_ns{0}, pb_blit_ns{0};
+  size_t preblit_scale_offset = 0;
+  size_t preblit_scale_bytes = 0;
   id<MTLBuffer> preblit_stage = nil;
   size_t preblit_stage_cap = 0;
+  id<MTLBuffer> weight_scales_buffers[2] = { nil, nil };
+  size_t weight_scales_caps[2] = { 0, 0 };
 };
 
 struct ccv_nnc_mfa_ane_rowwise_coreml_program_s {
@@ -1034,6 +1038,13 @@ void ccv_nnc_mfa_ane_rowwise_coreml_cache_destroy(ccv_nnc_mfa_ane_rowwise_coreml
     [cache->preblit_stage release];
     cache->preblit_stage = nil;
     cache->preblit_stage_cap = 0;
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (cache->weight_scales_buffers[i]) {
+      [cache->weight_scales_buffers[i] release];
+      cache->weight_scales_buffers[i] = nil;
+      cache->weight_scales_caps[i] = 0;
+    }
   }
   cache->program_cache.clear();
   destroy_shared_scratch(&cache->scratch);
@@ -1333,12 +1344,28 @@ int ccv_nnc_mfa_ane_rowwise_coreml_evaluate(
   return 1;
 }
 
+mtl_buffer_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_weight_scales_buffer(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache)
+{
+  return cache ? (mtl_buffer_t*)(void*)cache->weight_scales_buffers[cache->active_weight_slot] : nullptr;
+}
+
+int ccv_nnc_mfa_ane_rowwise_coreml_has_preblit(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
+    int fd, off_t file_offset, uint32_t N, uint32_t K, size_t scale_offset, size_t scale_bytes)
+{
+  if (!cache || fd < 0)
+    return 0;
+  std::lock_guard<std::mutex> lk(cache->preblit_mutex);
+  return ((cache->preblit_inflight || cache->preblit_ready) &&
+          cache->preblit_fd == fd && cache->preblit_file_offset == file_offset &&
+          cache->preblit_N == N && cache->preblit_K == K &&
+          cache->preblit_scale_offset == scale_offset && cache->preblit_scale_bytes == scale_bytes) ? 1 : 0;
+}
+
 int ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
-    int fd,
-    off_t file_offset,
-    uint32_t N,
-    uint32_t K)
+    int fd, off_t file_offset, uint32_t N, uint32_t K, size_t scale_offset, size_t scale_bytes)
 {
   if (!cache)
     return 0;
@@ -1353,7 +1380,10 @@ int ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(
       cache->preblit_fd == fd &&
       cache->preblit_file_offset == file_offset &&
       cache->preblit_N == N &&
-      cache->preblit_K == K;
+      cache->preblit_K == K &&
+      cache->preblit_scale_offset == scale_offset &&
+      cache->preblit_scale_bytes == scale_bytes &&
+      (scale_bytes == 0 || cache->weight_scales_buffers[cache->preblit_slot] != nil);
   cache->preblit_ready = false;
   if (hit)
     cache->active_weight_slot = cache->preblit_slot;
@@ -1374,10 +1404,7 @@ static bool pread_exact(const int fd, uint8_t* const dst, const size_t len, cons
 
 void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
-    int fd,
-    off_t file_offset,
-    uint32_t N,
-    uint32_t K)
+    int fd, off_t file_offset, uint32_t N, uint32_t K, size_t scale_offset, size_t scale_bytes)
 {
   if (!cache || fd < 0 || !N || !K || !cache->preblit_cpu_queue || !cache->preblit_mtl_queue || !cache->device)
     return;
@@ -1393,6 +1420,8 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
     cache->preblit_file_offset = file_offset;
     cache->preblit_N = N;
     cache->preblit_K = K;
+    cache->preblit_scale_offset = scale_offset;
+    cache->preblit_scale_bytes = scale_bytes;
     cache->preblit_slot = slot;
   }
   dispatch_async(cache->preblit_cpu_queue, ^{
@@ -1401,32 +1430,44 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
       const auto _pt0 = std::chrono::steady_clock::now();
       auto _pt1 = _pt0, _pt2 = _pt0;
       const size_t weight_bytes = (size_t)N * K * sizeof(int8_t);
+      const size_t read_bytes = scale_bytes > 0 ? (scale_offset + scale_bytes) : weight_bytes;
       id<MTLDevice> const dev = (__bridge id<MTLDevice>)(void*)cache->device;
-      if (!cache->preblit_stage || cache->preblit_stage_cap < weight_bytes) {
+      if (!cache->preblit_stage || cache->preblit_stage_cap < read_bytes) {
         if (cache->preblit_stage) { [cache->preblit_stage release]; cache->preblit_stage = nil; cache->preblit_stage_cap = 0; }
-        cache->preblit_stage = [dev newBufferWithLength:weight_bytes options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
-        cache->preblit_stage_cap = cache->preblit_stage ? weight_bytes : 0;
+        cache->preblit_stage = [dev newBufferWithLength:read_bytes options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
+        cache->preblit_stage_cap = cache->preblit_stage ? read_bytes : 0;
       }
       uint8_t* const stage_ptr = cache->preblit_stage ? (uint8_t*)cache->preblit_stage.contents : nullptr;
       bool read_ok = false;
       if (stage_ptr) {
-        struct radvisory rad = { file_offset, (int)std::min(weight_bytes, (size_t)(256u << 20)) };
+        struct radvisory rad = { file_offset, (int)std::min(read_bytes, (size_t)(256u << 20)) };
         (void)fcntl(fd, F_RDADVISE, &rad);
-        if (weight_bytes >= (16u << 20)) {
-          const size_t half = (weight_bytes / 2) & ~(size_t)4095;
+        if (read_bytes >= (16u << 20)) {
+          const size_t half = (read_bytes / 2) & ~(size_t)4095;
           bool right_ok = false;
           bool* const rp = &right_ok;
           dispatch_group_t const grp = dispatch_group_create();
           dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            *rp = pread_exact(fd, stage_ptr + half, weight_bytes - half, file_offset + (off_t)half);
+            *rp = pread_exact(fd, stage_ptr + half, read_bytes - half, file_offset + (off_t)half);
           });
           const bool left_ok = pread_exact(fd, stage_ptr, half, file_offset);
           dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
           dispatch_release(grp);
           read_ok = left_ok && right_ok;
         } else {
-          read_ok = pread_exact(fd, stage_ptr, weight_bytes, file_offset);
+          read_ok = pread_exact(fd, stage_ptr, read_bytes, file_offset);
         }
+      }
+      if (read_ok && scale_bytes > 0) {
+        if (!cache->weight_scales_buffers[slot] || cache->weight_scales_caps[slot] < scale_bytes) {
+          if (cache->weight_scales_buffers[slot]) { [cache->weight_scales_buffers[slot] release]; cache->weight_scales_buffers[slot] = nil; cache->weight_scales_caps[slot] = 0; }
+          cache->weight_scales_buffers[slot] = [dev newBufferWithLength:scale_bytes options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
+          cache->weight_scales_caps[slot] = cache->weight_scales_buffers[slot] ? scale_bytes : 0;
+        }
+        if (cache->weight_scales_buffers[slot])
+          std::memcpy(cache->weight_scales_buffers[slot].contents, stage_ptr + scale_offset, scale_bytes);
+        else
+          read_ok = false;
       }
       _pt1 = std::chrono::steady_clock::now();
       cache->pb_map_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt1 - _pt0).count(), std::memory_order_relaxed);
@@ -1671,11 +1712,13 @@ mtl_command_buffer_t* ccv_nnc_mfa_ane_rowwise_finish_command_batch_for_wait(
   return (mtl_command_buffer_t*)(void*)command_buffer;
 }
 
-int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(
+int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer_prof(
     mtl_command_buffer_t* command_buffer_handle,
+    uint64_t* gpu_ns_out,
     char* error_out,
     size_t error_out_size)
 {
+  if (gpu_ns_out) *gpu_ns_out = 0;
   id<MTLCommandBuffer> const command_buffer = bridge_command_buffer(command_buffer_handle);
   if (!command_buffer) {
     set_error(error_out, error_out_size, "command buffer is not available");
@@ -1688,9 +1731,21 @@ int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(
     set_error(error_out, error_out_size, "command buffer execution failed");
     return 0;
   }
+  if (gpu_ns_out) {
+    const double dt = command_buffer.GPUEndTime - command_buffer.GPUStartTime;
+    *gpu_ns_out = (dt > 0.0) ? (uint64_t)(dt * 1e9) : 0;
+  }
   [command_buffer release];
   set_error(error_out, error_out_size, "");
   return 1;
+}
+
+int ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer(
+    mtl_command_buffer_t* command_buffer_handle,
+    char* error_out,
+    size_t error_out_size)
+{
+  return ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer_prof(command_buffer_handle, nullptr, error_out, error_out_size);
 }
 
 int ccv_nnc_mfa_ane_rowwise_finish_command_batch_async(

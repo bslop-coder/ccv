@@ -41,6 +41,8 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
     mtl_buffer_t** tensors,
     size_t* tensor_offsets,
     ccv_nnc_stream_context_t* stream_context);
+int ccv_nnc_mfa_ane_rowwise_preblit_matches(
+    ccv_nnc_mfa_context_t* context, int fd, int64_t file_offset, uint32_t N, uint32_t K, uint32_t data_type);
 int ccv_nnc_mfa_run_ane_rowwise_gemm_preblit(
     ccv_nnc_mfa_context_t* context,
     ccv_nnc_mfa_ane_rowwise_gemm_params_t params,
