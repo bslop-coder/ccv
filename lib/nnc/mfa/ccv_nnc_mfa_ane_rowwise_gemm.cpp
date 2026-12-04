@@ -4,6 +4,7 @@
 #include "ccv_nnc_mfa_ane_rowwise_coreml.hpp"
 extern "C" {
 void ccv_nnc_mps_consume_file_prof(uint64_t* ns_out, uint64_t* calls_out, uint64_t* bytes_out);
+uint64_t ccv_nnc_mps_consume_gpu_prof(void);
 uint64_t ccv_nnc_flags(void);
 }
 #include "ccv_nnc_mfa_error.hpp"
@@ -1435,6 +1436,8 @@ static int run_ane_rowwise_gemm_impl(
     return 0;
   }
   const auto _at_pb = std::chrono::steady_clock::now();
+  if (skip_weight_upload && has_next)
+    ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(cache, next_item.fd, (off_t)next_item.file_offset, next_item.N, next_item.K, next_item.scale_offset, next_item.scale_bytes);
   uint64_t gpu_ns = 0;
   char wait_err[1024] = {};
   if (!ccv_nnc_mfa_ane_rowwise_wait_and_release_command_buffer_prof(quant_cb, &gpu_ns, wait_err, sizeof(wait_err))) {
@@ -1452,7 +1455,7 @@ static int run_ane_rowwise_gemm_impl(
     return 0;
   }
   const auto _at1 = std::chrono::steady_clock::now();
-  if (has_next)
+  if (!skip_weight_upload && has_next)
     ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(cache, next_item.fd, (off_t)next_item.file_offset, next_item.N, next_item.K, next_item.scale_offset, next_item.scale_bytes);
   if (!evaluate_program(cache, program, &error)) {
     ccv_nnc_mfa_ane_rowwise_coreml_program_release(program);
@@ -1504,15 +1507,16 @@ static int run_ane_rowwise_gemm_impl(
     if (acalls >= 168) {
       uint64_t f_ns = 0, f_calls = 0, f_bytes = 0, w_ns = 0, m_ns = 0, s_ns = 0, b_ns = 0;
       ccv_nnc_mps_consume_file_prof(&f_ns, &f_calls, &f_bytes);
+      const uint64_t tot_gpu_ns = ccv_nnc_mps_consume_gpu_prof();
       ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit_prof(cache, &w_ns, &m_ns, &s_ns, &b_ns);
       const double wall_ms = std::chrono::duration<double, std::milli>(_at3 - abatch_start).count();
       const double out_ms = wall_ms - (ap_ms + apb_ms + aq_ms + aa_ms + ad_ms);
       char pmsg[384];
       std::snprintf(pmsg, sizeof(pmsg),
-          "ANE-ONLY #%llu (flags=0x%llx preblit=%llu/168): wall=%.0fms | mmap=%.0fms(%llu,%.1fGB) prep=%.0fms pb_wait=%.0fms(cv=%.0fms) q_wait=%.0fms(gpu=%.0fms) ane=%.0fms deq=%.0fms out=%.0fms | pb(map=%.0fms surf=%.0fms blit=%.0fms)",
+          "ANE-ONLY #%llu (flags=0x%llx preblit=%llu/168): wall=%.0fms | mmap=%.0fms(%llu,%.1fGB) prep=%.0fms pb_wait=%.0fms(cv=%.0fms) q_wait=%.0fms(gpu=%.0fms,tot=%.0fms) ane=%.0fms deq=%.0fms out=%.0fms | pb(map=%.0fms surf=%.0fms blit=%.0fms)",
           (unsigned long long)++abatch, (unsigned long long)ccv_nnc_flags(), (unsigned long long)preblit_hits, wall_ms,
           f_ns * 1e-6, (unsigned long long)f_calls, f_bytes / 1e9,
-          ap_ms, apb_ms, w_ns * 1e-6, aq_ms, agpu_ms, aa_ms, ad_ms, out_ms,
+          ap_ms, apb_ms, w_ns * 1e-6, aq_ms, agpu_ms, tot_gpu_ns * 1e-6, aa_ms, ad_ms, out_ms,
           m_ns * 1e-6, s_ns * 1e-6, b_ns * 1e-6);
       ccv_nnc_mfa_log_message(pmsg);
       ap_ms = apb_ms = aq_ms = agpu_ms = aa_ms = ad_ms = 0;

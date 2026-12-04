@@ -992,8 +992,11 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
   std::atomic<uint64_t> pb_wait_ns{0}, pb_map_ns{0}, pb_surf_ns{0}, pb_blit_ns{0};
   size_t preblit_scale_offset = 0;
   size_t preblit_scale_bytes = 0;
-  id<MTLBuffer> weight_scales_buffers[2] = { nil, nil };
-  size_t weight_scales_caps[2] = { 0, 0 };
+  int active_scale_slot = 0;
+  int prev_scale_slot = 2;
+  int preblit_scale_slot = 1;
+  id<MTLBuffer> weight_scales_buffers[3] = { nil, nil, nil };
+  size_t weight_scales_caps[3] = { 0, 0, 0 };
 };
 
 struct ccv_nnc_mfa_ane_rowwise_coreml_program_s {
@@ -1032,7 +1035,7 @@ void ccv_nnc_mfa_ane_rowwise_coreml_cache_destroy(ccv_nnc_mfa_ane_rowwise_coreml
     [cache->preblit_mtl_queue release];
     cache->preblit_mtl_queue = nil;
   }
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 3; ++i) {
     if (cache->weight_scales_buffers[i]) {
       [cache->weight_scales_buffers[i] release];
       cache->weight_scales_buffers[i] = nil;
@@ -1340,7 +1343,7 @@ int ccv_nnc_mfa_ane_rowwise_coreml_evaluate(
 mtl_buffer_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_weight_scales_buffer(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache)
 {
-  return cache ? (mtl_buffer_t*)(void*)cache->weight_scales_buffers[cache->active_weight_slot] : nullptr;
+  return cache ? (mtl_buffer_t*)(void*)cache->weight_scales_buffers[cache->active_scale_slot] : nullptr;
 }
 
 int ccv_nnc_mfa_ane_rowwise_coreml_has_preblit(
@@ -1376,10 +1379,13 @@ int ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(
       cache->preblit_K == K &&
       cache->preblit_scale_offset == scale_offset &&
       cache->preblit_scale_bytes == scale_bytes &&
-      (scale_bytes == 0 || cache->weight_scales_buffers[cache->preblit_slot] != nil);
+      (scale_bytes == 0 || cache->weight_scales_buffers[cache->preblit_scale_slot] != nil);
   cache->preblit_ready = false;
-  if (hit)
+  if (hit) {
     cache->active_weight_slot = cache->preblit_slot;
+    cache->prev_scale_slot = cache->active_scale_slot;
+    cache->active_scale_slot = cache->preblit_scale_slot;
+  }
   return hit ? 1 : 0;
 }
 
@@ -1402,11 +1408,14 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
   if (!cache || fd < 0 || !N || !K || !cache->preblit_cpu_queue || !cache->preblit_mtl_queue || !cache->device)
     return;
   int slot = 0;
+  int s_slot = 0;
   {
     std::lock_guard<std::mutex> lk(cache->preblit_mutex);
     if (cache->preblit_inflight)
       return;
     slot = cache->active_weight_slot ^ 1;
+    while (s_slot == cache->active_scale_slot || s_slot == cache->prev_scale_slot)
+      ++s_slot;
     cache->preblit_inflight = true;
     cache->preblit_ready = false;
     cache->preblit_fd = fd;
@@ -1416,6 +1425,7 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
     cache->preblit_scale_offset = scale_offset;
     cache->preblit_scale_bytes = scale_bytes;
     cache->preblit_slot = slot;
+    cache->preblit_scale_slot = s_slot;
   }
   dispatch_async(cache->preblit_cpu_queue, ^{
     bool ok = false;
@@ -1427,12 +1437,12 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
       std::string err;
       CachedSurface* const dst = find_or_create_cached_surface(
           &cache->weight_surface_caches[slot], cache->device, K, N, MLMultiArrayDataTypeInt8, &err);
-      if (scale_bytes > 0 && (!cache->weight_scales_buffers[slot] || cache->weight_scales_caps[slot] < scale_bytes)) {
-        if (cache->weight_scales_buffers[slot]) { [cache->weight_scales_buffers[slot] release]; cache->weight_scales_buffers[slot] = nil; cache->weight_scales_caps[slot] = 0; }
-        cache->weight_scales_buffers[slot] = [dev newBufferWithLength:scale_bytes options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
-        cache->weight_scales_caps[slot] = cache->weight_scales_buffers[slot] ? scale_bytes : 0;
+      if (scale_bytes > 0 && (!cache->weight_scales_buffers[s_slot] || cache->weight_scales_caps[s_slot] < scale_bytes)) {
+        if (cache->weight_scales_buffers[s_slot]) { [cache->weight_scales_buffers[s_slot] release]; cache->weight_scales_buffers[s_slot] = nil; cache->weight_scales_caps[s_slot] = 0; }
+        cache->weight_scales_buffers[s_slot] = [dev newBufferWithLength:scale_bytes options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
+        cache->weight_scales_caps[s_slot] = cache->weight_scales_buffers[s_slot] ? scale_bytes : 0;
       }
-      uint8_t* const scale_ptr = (scale_bytes > 0 && cache->weight_scales_buffers[slot]) ? (uint8_t*)cache->weight_scales_buffers[slot].contents : nullptr;
+      uint8_t* const scale_ptr = (scale_bytes > 0 && cache->weight_scales_buffers[s_slot]) ? (uint8_t*)cache->weight_scales_buffers[s_slot].contents : nullptr;
       const auto _pt1 = std::chrono::steady_clock::now();
       cache->pb_surf_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt1 - _pt0).count(), std::memory_order_relaxed);
       if (dst && dst->pixel_buffer && (scale_bytes == 0 || scale_ptr) &&

@@ -679,7 +679,17 @@ typedef struct {
 static uint64_t _ccv_nnc_mps_file_ns = 0;
 static uint64_t _ccv_nnc_mps_file_calls = 0;
 static uint64_t _ccv_nnc_mps_file_bytes = 0;
+static uint64_t _ccv_nnc_mps_gpu_ns = 0;
 static os_unfair_lock _ccv_nnc_mps_prof_lock = OS_UNFAIR_LOCK_INIT;
+
+uint64_t ccv_nnc_mps_consume_gpu_prof(void)
+{
+	os_unfair_lock_lock(&_ccv_nnc_mps_prof_lock);
+	const uint64_t ns = _ccv_nnc_mps_gpu_ns;
+	_ccv_nnc_mps_gpu_ns = 0;
+	os_unfair_lock_unlock(&_ccv_nnc_mps_prof_lock);
+	return ns;
+}
 
 void ccv_nnc_mps_consume_file_prof(uint64_t* ns_out, uint64_t* calls_out, uint64_t* bytes_out)
 {
@@ -1337,6 +1347,12 @@ static void _ccv_nnc_mps_commit_command_buffer(MPSCommandBuffer* const command_b
 	id<MTLCommandBuffer> const mtl_command_buffer = [command_buffer.commandBuffer retain];
 	const int buffer_size = _ccv_nnc_mps_tracked_command_buffer_watermark();
 	[mtl_command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+		const double dt = buffer.GPUEndTime - buffer.GPUStartTime;
+		if (dt > 0.0) {
+			os_unfair_lock_lock(&_ccv_nnc_mps_prof_lock);
+			_ccv_nnc_mps_gpu_ns += (uint64_t)(dt * 1e9);
+			os_unfair_lock_unlock(&_ccv_nnc_mps_prof_lock);
+		}
 		_ccv_nnc_mps_release_tracked_command_buffer(buffer, buffer_size);
 	}];
 	[command_buffer commit];
