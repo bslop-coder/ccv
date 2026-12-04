@@ -19,7 +19,10 @@
 #include <cmath>
 #include <condition_variable>
 #include <mutex>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <mach/vm_page_size.h>
 #include <cstdint>
 #include <cstring>
@@ -987,6 +990,8 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
   uint32_t preblit_K = 0;
   int preblit_slot = 1;
   std::atomic<uint64_t> pb_wait_ns{0}, pb_map_ns{0}, pb_surf_ns{0}, pb_blit_ns{0};
+  id<MTLBuffer> preblit_stage = nil;
+  size_t preblit_stage_cap = 0;
 };
 
 struct ccv_nnc_mfa_ane_rowwise_coreml_program_s {
@@ -1024,6 +1029,11 @@ void ccv_nnc_mfa_ane_rowwise_coreml_cache_destroy(ccv_nnc_mfa_ane_rowwise_coreml
   if (cache->preblit_mtl_queue) {
     [cache->preblit_mtl_queue release];
     cache->preblit_mtl_queue = nil;
+  }
+  if (cache->preblit_stage) {
+    [cache->preblit_stage release];
+    cache->preblit_stage = nil;
+    cache->preblit_stage_cap = 0;
   }
   cache->program_cache.clear();
   destroy_shared_scratch(&cache->scratch);
@@ -1350,6 +1360,18 @@ int ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(
   return hit ? 1 : 0;
 }
 
+static bool pread_exact(const int fd, uint8_t* const dst, const size_t len, const off_t off)
+{
+  size_t done = 0;
+  while (done < len) {
+    const ssize_t n = pread(fd, dst + done, len - done, off + (off_t)done);
+    if (n > 0) done += (size_t)n;
+    else if (n < 0 && errno == EINTR) continue;
+    else return false;
+  }
+  return true;
+}
+
 void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
     int fd,
@@ -1379,23 +1401,36 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
       const auto _pt0 = std::chrono::steady_clock::now();
       auto _pt1 = _pt0, _pt2 = _pt0;
       const size_t weight_bytes = (size_t)N * K * sizeof(int8_t);
-      const off_t page_mask = (off_t)(vm_page_size - 1);
-      const off_t aligned_off = file_offset & ~page_mask;
-      const size_t delta = (size_t)(file_offset - aligned_off);
-      const size_t map_len = ((delta + weight_bytes + (size_t)page_mask) & ~(size_t)page_mask);
-      void* const bufptr = mmap(0, map_len, PROT_READ, MAP_PRIVATE, fd, aligned_off);
-      if (bufptr != MAP_FAILED) {
-        madvise(bufptr, map_len, MADV_SEQUENTIAL | MADV_WILLNEED);
-        id<MTLDevice> const dev = (__bridge id<MTLDevice>)(void*)cache->device;
-        id<MTLBuffer> const src = [dev newBufferWithBytesNoCopy:bufptr
-                                                        length:map_len
-                                                       options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared
-                                                   deallocator:^(void* p, NSUInteger l) {
-                                                     munmap(p, l);
-                                                   }];
-        _pt1 = std::chrono::steady_clock::now();
-        cache->pb_map_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt1 - _pt0).count(), std::memory_order_relaxed);
-        if (src) {
+      id<MTLDevice> const dev = (__bridge id<MTLDevice>)(void*)cache->device;
+      if (!cache->preblit_stage || cache->preblit_stage_cap < weight_bytes) {
+        if (cache->preblit_stage) { [cache->preblit_stage release]; cache->preblit_stage = nil; cache->preblit_stage_cap = 0; }
+        cache->preblit_stage = [dev newBufferWithLength:weight_bytes options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
+        cache->preblit_stage_cap = cache->preblit_stage ? weight_bytes : 0;
+      }
+      uint8_t* const stage_ptr = cache->preblit_stage ? (uint8_t*)cache->preblit_stage.contents : nullptr;
+      bool read_ok = false;
+      if (stage_ptr) {
+        struct radvisory rad = { file_offset, (int)std::min(weight_bytes, (size_t)(256u << 20)) };
+        (void)fcntl(fd, F_RDADVISE, &rad);
+        if (weight_bytes >= (16u << 20)) {
+          const size_t half = (weight_bytes / 2) & ~(size_t)4095;
+          bool right_ok = false;
+          bool* const rp = &right_ok;
+          dispatch_group_t const grp = dispatch_group_create();
+          dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            *rp = pread_exact(fd, stage_ptr + half, weight_bytes - half, file_offset + (off_t)half);
+          });
+          const bool left_ok = pread_exact(fd, stage_ptr, half, file_offset);
+          dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+          dispatch_release(grp);
+          read_ok = left_ok && right_ok;
+        } else {
+          read_ok = pread_exact(fd, stage_ptr, weight_bytes, file_offset);
+        }
+      }
+      _pt1 = std::chrono::steady_clock::now();
+      cache->pb_map_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt1 - _pt0).count(), std::memory_order_relaxed);
+      if (read_ok) {
           std::string err;
           CachedSurface* const dst = find_or_create_cached_surface(
               &cache->weight_surface_caches[slot], cache->device, K, N, MLMultiArrayDataTypeInt8, &err);
@@ -1405,8 +1440,8 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
             id<MTLCommandBuffer> const cb = [cache->preblit_mtl_queue commandBuffer];
             id<MTLBlitCommandEncoder> const blit = [cb blitCommandEncoder];
             if (cb && blit) {
-              [blit copyFromBuffer:src
-                      sourceOffset:delta
+              [blit copyFromBuffer:cache->preblit_stage
+                      sourceOffset:0
                           toBuffer:(__bridge id<MTLBuffer>)(void*)dst->buffer
                  destinationOffset:0
                               size:weight_bytes];
@@ -1416,12 +1451,8 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
               ok = (cb.status == MTLCommandBufferStatusCompleted);
             }
           }
-          [src release];
-          const auto _pt3 = std::chrono::steady_clock::now();
-          cache->pb_blit_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt3 - _pt2).count(), std::memory_order_relaxed);
-        } else {
-          munmap(bufptr, map_len);
-        }
+        const auto _pt3 = std::chrono::steady_clock::now();
+        cache->pb_blit_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt3 - _pt2).count(), std::memory_order_relaxed);
       }
     }
     {
