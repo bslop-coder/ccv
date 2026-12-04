@@ -992,8 +992,6 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
   std::atomic<uint64_t> pb_wait_ns{0}, pb_map_ns{0}, pb_surf_ns{0}, pb_blit_ns{0};
   size_t preblit_scale_offset = 0;
   size_t preblit_scale_bytes = 0;
-  id<MTLBuffer> preblit_stage = nil;
-  size_t preblit_stage_cap = 0;
   id<MTLBuffer> weight_scales_buffers[2] = { nil, nil };
   size_t weight_scales_caps[2] = { 0, 0 };
 };
@@ -1033,11 +1031,6 @@ void ccv_nnc_mfa_ane_rowwise_coreml_cache_destroy(ccv_nnc_mfa_ane_rowwise_coreml
   if (cache->preblit_mtl_queue) {
     [cache->preblit_mtl_queue release];
     cache->preblit_mtl_queue = nil;
-  }
-  if (cache->preblit_stage) {
-    [cache->preblit_stage release];
-    cache->preblit_stage = nil;
-    cache->preblit_stage_cap = 0;
   }
   for (int i = 0; i < 2; ++i) {
     if (cache->weight_scales_buffers[i]) {
@@ -1428,70 +1421,49 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
     bool ok = false;
     @autoreleasepool {
       const auto _pt0 = std::chrono::steady_clock::now();
-      auto _pt1 = _pt0, _pt2 = _pt0;
       const size_t weight_bytes = (size_t)N * K * sizeof(int8_t);
-      const size_t read_bytes = scale_bytes > 0 ? (scale_offset + scale_bytes) : weight_bytes;
+      const size_t rad_bytes = scale_bytes > 0 ? (scale_offset + scale_bytes) : weight_bytes;
       id<MTLDevice> const dev = (__bridge id<MTLDevice>)(void*)cache->device;
-      if (!cache->preblit_stage || cache->preblit_stage_cap < read_bytes) {
-        if (cache->preblit_stage) { [cache->preblit_stage release]; cache->preblit_stage = nil; cache->preblit_stage_cap = 0; }
-        cache->preblit_stage = [dev newBufferWithLength:read_bytes options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
-        cache->preblit_stage_cap = cache->preblit_stage ? read_bytes : 0;
+      std::string err;
+      CachedSurface* const dst = find_or_create_cached_surface(
+          &cache->weight_surface_caches[slot], cache->device, K, N, MLMultiArrayDataTypeInt8, &err);
+      if (scale_bytes > 0 && (!cache->weight_scales_buffers[slot] || cache->weight_scales_caps[slot] < scale_bytes)) {
+        if (cache->weight_scales_buffers[slot]) { [cache->weight_scales_buffers[slot] release]; cache->weight_scales_buffers[slot] = nil; cache->weight_scales_caps[slot] = 0; }
+        cache->weight_scales_buffers[slot] = [dev newBufferWithLength:scale_bytes options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
+        cache->weight_scales_caps[slot] = cache->weight_scales_buffers[slot] ? scale_bytes : 0;
       }
-      uint8_t* const stage_ptr = cache->preblit_stage ? (uint8_t*)cache->preblit_stage.contents : nullptr;
-      bool read_ok = false;
-      if (stage_ptr) {
-        struct radvisory rad = { file_offset, (int)std::min(read_bytes, (size_t)(256u << 20)) };
-        (void)fcntl(fd, F_RDADVISE, &rad);
-        if (read_bytes >= (16u << 20)) {
-          const size_t half = (read_bytes / 2) & ~(size_t)4095;
-          bool right_ok = false;
-          bool* const rp = &right_ok;
-          dispatch_group_t const grp = dispatch_group_create();
-          dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            *rp = pread_exact(fd, stage_ptr + half, read_bytes - half, file_offset + (off_t)half);
-          });
-          const bool left_ok = pread_exact(fd, stage_ptr, half, file_offset);
-          dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
-          dispatch_release(grp);
-          read_ok = left_ok && right_ok;
-        } else {
-          read_ok = pread_exact(fd, stage_ptr, read_bytes, file_offset);
-        }
-      }
-      if (read_ok && scale_bytes > 0) {
-        if (!cache->weight_scales_buffers[slot] || cache->weight_scales_caps[slot] < scale_bytes) {
-          if (cache->weight_scales_buffers[slot]) { [cache->weight_scales_buffers[slot] release]; cache->weight_scales_buffers[slot] = nil; cache->weight_scales_caps[slot] = 0; }
-          cache->weight_scales_buffers[slot] = [dev newBufferWithLength:scale_bytes options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
-          cache->weight_scales_caps[slot] = cache->weight_scales_buffers[slot] ? scale_bytes : 0;
-        }
-        if (cache->weight_scales_buffers[slot])
-          std::memcpy(cache->weight_scales_buffers[slot].contents, stage_ptr + scale_offset, scale_bytes);
-        else
-          read_ok = false;
-      }
-      _pt1 = std::chrono::steady_clock::now();
-      cache->pb_map_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt1 - _pt0).count(), std::memory_order_relaxed);
-      if (read_ok) {
-          std::string err;
-          CachedSurface* const dst = find_or_create_cached_surface(
-              &cache->weight_surface_caches[slot], cache->device, K, N, MLMultiArrayDataTypeInt8, &err);
-          _pt2 = std::chrono::steady_clock::now();
-          cache->pb_surf_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt2 - _pt1).count(), std::memory_order_relaxed);
-          if (dst && dst->buffer) {
-            id<MTLCommandBuffer> const cb = [cache->preblit_mtl_queue commandBuffer];
-            id<MTLBlitCommandEncoder> const blit = [cb blitCommandEncoder];
-            if (cb && blit) {
-              [blit copyFromBuffer:cache->preblit_stage
-                      sourceOffset:0
-                          toBuffer:(__bridge id<MTLBuffer>)(void*)dst->buffer
-                 destinationOffset:0
-                              size:weight_bytes];
-              [blit endEncoding];
-              [cb commit];
-              [cb waitUntilCompleted];
-              ok = (cb.status == MTLCommandBufferStatusCompleted);
-            }
+      uint8_t* const scale_ptr = (scale_bytes > 0 && cache->weight_scales_buffers[slot]) ? (uint8_t*)cache->weight_scales_buffers[slot].contents : nullptr;
+      const auto _pt1 = std::chrono::steady_clock::now();
+      cache->pb_surf_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt1 - _pt0).count(), std::memory_order_relaxed);
+      if (dst && dst->pixel_buffer && (scale_bytes == 0 || scale_ptr) &&
+          CVPixelBufferLockBaseAddress(dst->pixel_buffer, 0) == kCVReturnSuccess) {
+        uint8_t* const dst_ptr = (uint8_t*)CVPixelBufferGetBaseAddress(dst->pixel_buffer);
+        const size_t dst_bpr = CVPixelBufferGetBytesPerRow(dst->pixel_buffer);
+        const size_t dst_rows = CVPixelBufferGetHeight(dst->pixel_buffer);
+        if (dst_ptr && dst_bpr == K && dst_rows >= N) {
+          struct radvisory rad = { file_offset, (int)std::min(rad_bytes, (size_t)(256u << 20)) };
+          (void)fcntl(fd, F_RDADVISE, &rad);
+          if (weight_bytes >= (16u << 20)) {
+            const size_t half = (weight_bytes / 2) & ~(size_t)4095;
+            bool right_ok = false;
+            bool* const rp = &right_ok;
+            dispatch_group_t const grp = dispatch_group_create();
+            dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+              *rp = pread_exact(fd, dst_ptr + half, weight_bytes - half, file_offset + (off_t)half) &&
+                  (!scale_ptr || pread_exact(fd, scale_ptr, scale_bytes, file_offset + (off_t)scale_offset));
+            });
+            const bool left_ok = pread_exact(fd, dst_ptr, half, file_offset);
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+            dispatch_release(grp);
+            ok = left_ok && right_ok;
+          } else {
+            ok = pread_exact(fd, dst_ptr, weight_bytes, file_offset) &&
+                (!scale_ptr || pread_exact(fd, scale_ptr, scale_bytes, file_offset + (off_t)scale_offset));
           }
+        }
+        const auto _pt2 = std::chrono::steady_clock::now();
+        cache->pb_map_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt2 - _pt1).count(), std::memory_order_relaxed);
+        CVPixelBufferUnlockBaseAddress(dst->pixel_buffer, 0);
         const auto _pt3 = std::chrono::steady_clock::now();
         cache->pb_blit_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_pt3 - _pt2).count(), std::memory_order_relaxed);
       }
