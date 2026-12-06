@@ -443,7 +443,9 @@ static int _ccv_nnc_scaled_dot_product_attention_forw_mps(const ccv_nnc_cmd_t cm
 			params.batch_dims_mask[1] = 0;
 		}
 		ccv_nnc_mfa_prepare_attention(context, params);
-
+		const int _attn_prof = (METAL_LOG_LEVEL(context) >= 2 && stream_context);
+		if (_attn_prof)
+			ccv_nnc_mps_begin_attn_prof(stream_context);
 		mtl_command_batch_t* command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
 		mtl_buffer_t* mask_buffer = NULL;
 		if (params.masked) {
@@ -649,6 +651,8 @@ static int _ccv_nnc_scaled_dot_product_attention_forw_mps(const ccv_nnc_cmd_t cm
 			}
 
 		ccv_nnc_stream_context_finish_command_batch(stream_context, command_batch);
+		if (_attn_prof)
+			ccv_nnc_mps_end_attn_prof(stream_context);
 	}
 	return CCV_NNC_EXEC_SUCCESS;
 }
