@@ -1485,8 +1485,12 @@ static int run_ane_rowwise_gemm_impl(
   }
   const auto _at3 = std::chrono::steady_clock::now();
 #if CCV_METAL_LOGGING_ENABLE
-  if (METAL_LOG_LEVEL(context) >= 2) {
-    static int seq_log = 0;
+  static int seq_log = 0;
+  static int seq_prev_lvl = 0;
+  const int seq_cur_lvl = METAL_LOG_LEVEL(context);
+  if (seq_cur_lvl >= 2 && seq_prev_lvl < 2) seq_log = 0;
+  seq_prev_lvl = seq_cur_lvl;
+  if (seq_cur_lvl >= 2) {
     if (params.M >= 1024 && seq_log < 16) {
       char smsg[160];
       std::snprintf(smsg, sizeof(smsg), "ANE-SEQ #%d: M=%u N=%u K=%u act=%p+%zu fb=%d",
