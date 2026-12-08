@@ -3,10 +3,6 @@
 #include "AttentionKernel.hpp"
 #include "../ccv_nnc_mfa_hash.hpp"
 #include "../ccv_nnc_mfa_error.hpp"
-#include <cmath>
-#include <cstdio>
-#include <mutex>
-extern "C" void ccv_nnc_mfa_log_message(const char* message);
 
 bool AttentionDescriptor::operator==(const AttentionDescriptor& rhs) const {
   auto lhsDimensions = matrixDimensions;
@@ -65,115 +61,6 @@ std::size_t std::hash<AttentionDescriptor>::operator()(const AttentionDescriptor
   seed = combine_32(seed, (hash.loadR ? 1 : 0) | (hash.loadC ? 2 : 0));
   seed = combine_32(seed, pack_32(simd::ushort2 { hash.type.value, 0 } ));
   return seed;
-}
-
-struct Apple9D128Cfg {
-  unsigned short P, T, H;
-  bool cQ, cO, aC, aL;
-};
-
-static Apple9D128Cfg selectApple9D128(
-    MTL::Device *const device,
-    const AttentionOperands<GEMMOperandPrecision>& memPrec,
-    const AttentionOperands<GEMMOperandPrecision>& regPrec) noexcept
-{
-  static const Apple9D128Cfg kCands[] = {
-    { 16, 128, 32, false, true,  true,  false },
-    { 16, 128, 64, false, true,  true,  false },
-    { 16,  64, 64, true,  true,  true,  false },
-    { 32,  64, 32, true,  true,  true,  false },
-    { 32,  64, 64, false, true,  true,  false },
-    { 32, 128, 32, true,  false, true,  false },
-    { 32, 128, 32, true,  false, false, true  },
-    { 16, 128, 64, false, true,  false, true  },
-  };
-  static std::once_flag once;
-  static int bestIdx = 0;
-  std::call_once(once, [&]() {
-    auto cq = NS::TransferPtr(device->newCommandQueue());
-    if (!cq) return;
-    const uint32_t R = 4096, C = 4096, Hq = 4, Hk = 1, D = 128;
-    const auto opts = MTL::ResourceStorageModeShared;
-    auto q = NS::TransferPtr(device->newBuffer((size_t)R * Hq * D * 2, opts));
-    auto k = NS::TransferPtr(device->newBuffer((size_t)C * Hk * D * 2, opts));
-    auto v = NS::TransferPtr(device->newBuffer((size_t)C * Hk * D * 2, opts));
-    auto o = NS::TransferPtr(device->newBuffer((size_t)R * Hq * D * 4, opts));
-    auto l = NS::TransferPtr(device->newBuffer((size_t)R * Hq * 4, opts));
-    if (!q || !k || !v || !o || !l) return;
-    for (size_t i = 0; i < (size_t)R * Hq * D; ++i) ((uint16_t*)q->contents())[i] = 0x3800;
-    for (size_t i = 0; i < (size_t)C * Hk * D; ++i) {
-      ((uint16_t*)k->contents())[i] = 0x3800;
-      ((uint16_t*)v->contents())[i] = 0x3800;
-    }
-    AttentionOperands<bool> tr, ld;
-    tr[AttentionOperand::Q] = false; tr[AttentionOperand::K] = false; tr[AttentionOperand::V] = false; tr[AttentionOperand::O] = false;
-    ld[AttentionOperand::Q] = true; ld[AttentionOperand::K] = true; ld[AttentionOperand::V] = true; ld[AttentionOperand::O] = true;
-    double bestSec = 1e9;
-    char logbuf[320];
-    int pos = std::snprintf(logbuf, sizeof(logbuf), "ATTN-PROBE D=128:");
-    for (int ci = 0; ci < (int)(sizeof(kCands) / sizeof(kCands[0])); ++ci) {
-      const auto& c = kCands[ci];
-      AttentionOperands<bool> cs;
-      cs[AttentionOperand::Q] = c.cQ;
-      cs[AttentionOperand::O] = c.cO;
-      AttentionKernelDescriptor kd(simd::ushort3{c.P, c.T, c.H}, cs, D, memPrec, c.aC, c.aL, regPrec, tr, ld, AttentionKernelType::forward, false, false, false, 0);
-      auto pool = NS::AutoreleasePool::alloc()->init();
-      AttentionKernel kernel(kd, device);
-      double candSec = 1e9;
-      if (kernel.library) {
-        auto cv = NS::TransferPtr(MTL::FunctionConstantValues::alloc()->init());
-        uint32_t ratio = Hq / Hk, bs = 0, ldq = Hq * D, ldk = Hk * D;
-        float sc = 1.0f / std::sqrt((float)D);
-        bool sinks = false;
-        cv->setConstantValue(&R, MTL::DataTypeUInt, NS::UInteger(0));
-        cv->setConstantValue(&C, MTL::DataTypeUInt, 1);
-        cv->setConstantValue(&Hq, MTL::DataTypeUInt, 2);
-        cv->setConstantValue(&ratio, MTL::DataTypeUInt, 3);
-        cv->setConstantValue(&sc, MTL::DataTypeFloat, 4);
-        for (int b = 0; b < 4; ++b) cv->setConstantValue(&bs, MTL::DataTypeUInt, 5 + b);
-        cv->setConstantValue(&ldq, MTL::DataTypeUInt, 15);
-        cv->setConstantValue(&ldk, MTL::DataTypeUInt, 16);
-        cv->setConstantValue(&ldk, MTL::DataTypeUInt, 17);
-        cv->setConstantValue(&ldq, MTL::DataTypeUInt, 18);
-        cv->setConstantValue(&sinks, MTL::DataTypeBool, 28);
-        NS::Error* err = nil;
-        auto fn = NS::TransferPtr(kernel.library->newFunction(NS::String::string("attention", NS::UTF8StringEncoding), cv.get(), &err));
-        if (fn && !err) {
-          auto pd = NS::TransferPtr(MTL::ComputePipelineDescriptor::alloc()->init());
-          pd->setComputeFunction(fn.get());
-          pd->setMaxTotalThreadsPerThreadgroup(1024);
-          auto pso = NS::TransferPtr(device->newComputePipelineState(pd.get(), MTL::PipelineOptionNone, NULL, &err));
-          if (pso && !err && kernel.threadgroupSize <= pso->maxTotalThreadsPerThreadgroup()) {
-            for (int it = 0; it < 3; ++it) {
-              MTL::CommandBuffer* const cb = cq->commandBuffer();
-              MTL::ComputeCommandEncoder* const enc = cb->computeCommandEncoder();
-              enc->setComputePipelineState(pso.get());
-              enc->setThreadgroupMemoryLength(kernel.threadgroupMemoryAllocation, 0);
-              enc->setBuffer(q.get(), 0, 0);
-              enc->setBuffer(k.get(), 0, 1);
-              enc->setBuffer(v.get(), 0, 2);
-              enc->setBuffer(o.get(), 0, 3);
-              enc->setBuffer(l.get(), 0, 4);
-              enc->dispatchThreadgroups(MTL::Size(((R + c.P - 1) / c.P) * Hq, 1, 1), MTL::Size(kernel.threadgroupSize, 1, 1));
-              enc->endEncoding();
-              cb->commit();
-              cb->waitUntilCompleted();
-              const double sec = cb->GPUEndTime() - cb->GPUStartTime();
-              if (it > 0 && sec > 0.0 && sec < candSec) candSec = sec;
-            }
-          }
-        }
-      }
-      pool->drain();
-      if (candSec < bestSec) { bestSec = candSec; bestIdx = ci; }
-      if (pos < (int)sizeof(logbuf) - 24)
-        pos += std::snprintf(logbuf + pos, sizeof(logbuf) - pos, " %d:%.2f", ci, candSec < 1e8 ? candSec * 1e3 : -1.0);
-    }
-    const auto& w = kCands[bestIdx];
-    std::snprintf(logbuf + pos, sizeof(logbuf) - pos, " | best=#%d(%u,%u,%u,Q%dO%d,C%dL%d)", bestIdx, w.P, w.T, w.H, (int)w.cQ, (int)w.cO, (int)w.aC, (int)w.aL);
-    ccv_nnc_mfa_log_message(logbuf);
-  });
-  return kCands[bestIdx];
 }
 
 AttentionKernelDescriptor AttentionDescriptor::kernelDescriptor(MTL::Device *const device, const DeviceProperties &dprops) const noexcept {
@@ -265,12 +152,11 @@ AttentionKernelDescriptor AttentionDescriptor::kernelDescriptor(MTL::Device *con
     if (type.value == AttentionKernelType::forward && lowPrecisionInputs && !isBF16 && lowPrecisionIntermediates &&
         matrixDimensions[2] == 128 && !isCausal && !masked && !isVarlen && !attentionSinks && !sinksPerQuery &&
         relativeBiasExtent == 0 && slidingWindow == 0 && !loadR && !loadC) {
-      const auto cfg = selectApple9D128(device, memPrec, regPrec);
-      bdims = simd::ushort3 { cfg.P, cfg.T, cfg.H };
-      cstate[AttentionOperand::Q] = cfg.cQ;
-      cstate[AttentionOperand::O] = cfg.cO;
-      aCache = cfg.aC;
-      aLoad = cfg.aL;
+      bdims = simd::ushort3 { 16, 64, 64 };
+      cstate[AttentionOperand::Q] = true;
+      cstate[AttentionOperand::O] = true;
+      aCache = true;
+      aLoad = false;
     }
     auto descriptor = AttentionKernelDescriptor(bdims, cstate, createHeadDimension(), memPrec, aCache, aLoad, regPrec, createTransposeState(), createLeadingDimensions(), type, isCausal, masked, isVarlen, slidingWindowKernelVariant);
     descriptor.loadR = loadR;

@@ -1485,19 +1485,6 @@ static int run_ane_rowwise_gemm_impl(
   }
   const auto _at3 = std::chrono::steady_clock::now();
 #if CCV_METAL_LOGGING_ENABLE
-  static int seq_log = 0;
-  static int seq_prev_lvl = 0;
-  const int seq_cur_lvl = METAL_LOG_LEVEL(context);
-  if (seq_cur_lvl >= 2 && seq_prev_lvl < 2) seq_log = 0;
-  seq_prev_lvl = seq_cur_lvl;
-  if (seq_cur_lvl >= 2) {
-    if (params.M >= 1024 && seq_log < 16) {
-      char smsg[160];
-      std::snprintf(smsg, sizeof(smsg), "ANE-SEQ #%d: M=%u N=%u K=%u act=%p+%zu fb=%d",
-          seq_log++, params.M, params.N, params.K, (const void*)activation, tensor_offsets[0], fd >= 0 ? 1 : 0);
-      ccv_nnc_mfa_log_message(smsg);
-    }
-  }
   if (METAL_LOG_LEVEL(context) >= 1) {
     static std::mutex ane_prof_mtx;
     static double ap_ms = 0, apb_ms = 0, aq_ms = 0, agpu_ms = 0, aa_ms = 0, ad_ms = 0;

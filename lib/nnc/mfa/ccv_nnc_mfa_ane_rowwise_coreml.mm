@@ -1465,19 +1465,27 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
         if (dst_ptr && dst_bpr == K && dst_rows >= N) {
           struct radvisory rad = { file_offset, (int)std::min(rad_bytes, (size_t)(256u << 20)) };
           (void)fcntl(fd, F_RDADVISE, &rad);
-          if (weight_bytes >= (16u << 20)) {
-            const size_t half = (weight_bytes / 2) & ~(size_t)4095;
-            bool right_ok = false;
-            bool* const rp = &right_ok;
+          const uint32_t chunks = (weight_bytes >= (32u << 20)) ? 4u : ((weight_bytes >= (16u << 20)) ? 2u : 1u);
+          if (chunks > 1) {
+            std::atomic<bool> all_ok{true};
+            std::atomic<bool>* const okp = &all_ok;
+            const size_t step = (weight_bytes / chunks) & ~(size_t)4095;
             dispatch_group_t const grp = dispatch_group_create();
-            dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-              *rp = pread_exact(fd, dst_ptr + half, weight_bytes - half, file_offset + (off_t)half) &&
-                  (!scale_ptr || pread_exact(fd, scale_ptr, scale_bytes, file_offset + (off_t)scale_offset));
-            });
-            const bool left_ok = pread_exact(fd, dst_ptr, half, file_offset);
+            for (uint32_t ci = 1; ci < chunks; ++ci) {
+              const size_t off = (size_t)ci * step;
+              const size_t len = (ci + 1 == chunks) ? (weight_bytes - off) : step;
+              const bool read_scales = (ci + 1 == chunks) && (scale_ptr != nullptr);
+              dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                const bool r = pread_exact(fd, dst_ptr + off, len, file_offset + (off_t)off) &&
+                    (!read_scales || pread_exact(fd, scale_ptr, scale_bytes, file_offset + (off_t)scale_offset));
+                if (!r) okp->store(false, std::memory_order_relaxed);
+              });
+            }
+            if (!pread_exact(fd, dst_ptr, step, file_offset))
+              all_ok.store(false, std::memory_order_relaxed);
             dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
             dispatch_release(grp);
-            ok = left_ok && right_ok;
+            ok = all_ok.load(std::memory_order_relaxed);
           } else {
             ok = pread_exact(fd, dst_ptr, weight_bytes, file_offset) &&
                 (!scale_ptr || pread_exact(fd, scale_ptr, scale_bytes, file_offset + (off_t)scale_offset));
