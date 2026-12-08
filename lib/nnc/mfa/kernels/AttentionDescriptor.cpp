@@ -106,8 +106,8 @@ static Apple9D128Cfg selectApple9D128(
       ((uint16_t*)v->contents())[i] = 0x3800;
     }
     AttentionOperands<bool> tr, ld;
-    tr[AttentionOperand::Q] = tr[AttentionOperand::K] = tr[AttentionOperand::V] = tr[AttentionOperand::O] = false;
-    ld[AttentionOperand::Q] = ld[AttentionOperand::K] = ld[AttentionOperand::V] = ld[AttentionOperand::O] = true;
+    tr[AttentionOperand::Q] = false; tr[AttentionOperand::K] = false; tr[AttentionOperand::V] = false; tr[AttentionOperand::O] = false;
+    ld[AttentionOperand::Q] = true; ld[AttentionOperand::K] = true; ld[AttentionOperand::V] = true; ld[AttentionOperand::O] = true;
     double bestSec = 1e9;
     char logbuf[320];
     int pos = std::snprintf(logbuf, sizeof(logbuf), "ATTN-PROBE D=128:");
