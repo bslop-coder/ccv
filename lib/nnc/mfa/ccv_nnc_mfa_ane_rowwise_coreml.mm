@@ -789,6 +789,7 @@ static NSString* build_metadata_json(
     const uint32_t K,
     const uint32_t N,
     const uint32_t padded_M,
+    const uint32_t n_split,
     const uint32_t k_split)
 {
   NSMutableDictionary* const root = default_metadata_root();
@@ -802,7 +803,15 @@ static NSString* build_metadata_json(
   root[@"outputSchema"] = @[
     schema_entry_for_name(@"mm", "Float16", y_shape),
   ];
-  if (k_split > 1) {
+  if (n_split > 1) {
+    root[@"mlProgramOperationTypeHistogram"] = @{
+      @"Ios19.dequantize" : @(k_split + n_split * k_split),
+      @"Ios18.matmul" : @(n_split * k_split),
+      @"Ios18.slice_by_size" : @((k_split > 1 ? k_split : 0) + n_split * k_split),
+      @"Ios18.add" : @(n_split * (k_split > 0 ? k_split - 1 : 0)),
+      @"Ios15.concat" : @1,
+    };
+  } else if (k_split > 1) {
     root[@"mlProgramOperationTypeHistogram"] = @{
       @"Ios19.dequantize" : @(k_split * 2),
       @"Ios18.matmul" : @(k_split),
@@ -884,6 +893,8 @@ static void select_two_input_names(
     *w_out = w;
 }
 
+static NSString* generate_tiled_i8_matmul_mil(uint32_t K, uint32_t N, uint32_t M, float dq_scale, uint32_t n_split, uint32_t k_split);
+
 static std::unique_ptr<CompiledProgram> compile_program(
     const uint32_t padded_M,
     const uint32_t N,
@@ -892,7 +903,12 @@ static std::unique_ptr<CompiledProgram> compile_program(
 {
   @autoreleasepool {
     const float model_scale = 1.0f / std::sqrt((float)K);
-    const uint32_t k_split = select_matmul_k_split(padded_M, N, K);
+    uint32_t n_split = 1;
+    uint32_t k_split = select_matmul_k_split(padded_M, N, K);
+    if (padded_M > kANESmallM) {
+      if (K == 6144 && N == 16384) { n_split = 16; k_split = 3; }
+      else if (K == 16384 && N == 6144) { n_split = 4; k_split = 4; }
+    }
     NSString* const temp_directory = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mlmodelc", [[NSUUID UUID] UUIDString]]];
     NSFileManager* const file_manager = [NSFileManager defaultManager];
     NSError* error = nil;
@@ -907,10 +923,10 @@ static std::unique_ptr<CompiledProgram> compile_program(
         *error_out = "failed to write coremldata.bin";
       return {};
     }
-    if (!write_text_file(generate_dynamic_i8_two_input_matmul_scaled_mil(K, N, padded_M, model_scale, k_split),
+    if (!write_text_file(generate_tiled_i8_matmul_mil(K, N, padded_M, model_scale, n_split, k_split),
                          [temp_directory stringByAppendingPathComponent:@"model.mil"], error_out))
       return {};
-    if (!write_text_file(build_metadata_json(K, N, padded_M, k_split),
+    if (!write_text_file(build_metadata_json(K, N, padded_M, n_split, k_split),
                          [temp_directory stringByAppendingPathComponent:@"metadata.json"], error_out))
       return {};
     if (!write_text_file(build_manifest_json(@"model.mil", @"weights"),
@@ -1065,83 +1081,6 @@ static NSString* generate_tiled_i8_matmul_mil(
   return mil;
 }
 
-static double bench_tiled_mil(uint32_t M, uint32_t N, uint32_t K, uint32_t ns, uint32_t ks)
-{
-  @autoreleasepool {
-    NSString* const dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mlmodelc", [[NSUUID UUID] UUIDString]]];
-    NSFileManager* const fm = [NSFileManager defaultManager];
-    std::string err;
-    NSString* const mil = generate_tiled_i8_matmul_mil(K, N, M, 1.0f / std::sqrt((float)K), ns, ks);
-    NSMutableDictionary* const root = default_metadata_root();
-    root[@"inputSchema"] = @[schema_entry_for_name(@"x", "Int8", make_shape(1, 1, K, M)), schema_entry_for_name(@"w", "Int8", make_shape(1, 1, N, K))];
-    root[@"outputSchema"] = @[schema_entry_for_name(@"mm", "Float16", make_shape(1, 1, N, M))];
-    root[@"mlProgramOperationTypeHistogram"] = @{@"Ios19.dequantize":@(ks + ns * ks), @"Ios18.matmul":@(ns * ks)};
-    NSData* const jd = [NSJSONSerialization dataWithJSONObject:@[root] options:NSJSONWritingPrettyPrinted error:nil];
-    NSString* const md = [[[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] autorelease];
-    if (![fm createDirectoryAtPath:[dir stringByAppendingPathComponent:@"weights"] withIntermediateDirectories:YES attributes:nil error:nil] ||
-        ![synthesized_coremldata(K, N, M) writeToFile:[dir stringByAppendingPathComponent:@"coremldata.bin"] atomically:YES] ||
-        !write_text_file(mil, [dir stringByAppendingPathComponent:@"model.mil"], &err) ||
-        !write_text_file(md, [dir stringByAppendingPathComponent:@"metadata.json"], &err) ||
-        !write_text_file(build_manifest_json(@"model.mil", @"weights"), [dir stringByAppendingPathComponent:@"Manifest.json"], &err) ||
-        ![[NSData data] writeToFile:[dir stringByAppendingPathComponent:@"weights/weight.bin"] atomically:YES]) {
-      [fm removeItemAtPath:dir error:nil]; return -1.0;
-    }
-    MLModelConfiguration* const cfg = [[[MLModelConfiguration alloc] init] autorelease];
-    cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-    NSError* ns_err = nil;
-    MLModel* const model = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:dir] configuration:cfg error:&ns_err];
-    [fm removeItemAtPath:dir error:nil];
-    if (!model) return -1.0;
-    CVPixelBufferRef xpx = create_pixel_buffer_for_dimensions(M, K, MLMultiArrayDataTypeInt8, &err);
-    CVPixelBufferRef wpx = create_pixel_buffer_for_dimensions(K, N, MLMultiArrayDataTypeInt8, &err);
-    CVPixelBufferRef ypx = create_pixel_buffer_for_dimensions(M, N, MLMultiArrayDataTypeFloat16, &err);
-    if (!xpx || !wpx || !ypx) { if (xpx) CFRelease(xpx); if (wpx) CFRelease(wpx); if (ypx) CFRelease(ypx); return -1.0; }
-    for (CVPixelBufferRef px : {xpx, wpx}) {
-      CVPixelBufferLockBaseAddress(px, 0);
-      std::memset(CVPixelBufferGetBaseAddress(px), 0x11, CVPixelBufferGetDataSize(px));
-      CVPixelBufferUnlockBaseAddress(px, 0);
-    }
-    MLMultiArray* xa = create_multiarray_with_pixel_buffer(xpx, make_shape(1, 1, K, M), &err);
-    MLMultiArray* wa = create_multiarray_with_pixel_buffer(wpx, make_shape(1, 1, N, K), &err);
-    MLMultiArray* ya = create_multiarray_with_pixel_buffer(ypx, make_shape(1, 1, N, M), &err);
-    MLDictionaryFeatureProvider* prov = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x":[MLFeatureValue featureValueWithMultiArray:xa], @"w":[MLFeatureValue featureValueWithMultiArray:wa]} error:&ns_err];
-    MLPredictionOptions* opts = [[MLPredictionOptions alloc] init];
-    if (output_backing_key_supported()) [opts setOutputBackings:@{@"mm":ya}];
-    double best_ms = 1e9;
-    for (int it = 0; it < 4; ++it) {
-      const auto t0 = std::chrono::steady_clock::now();
-      id<MLFeatureProvider> out = [model predictionFromFeatures:prov options:opts error:&ns_err];
-      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-      if (!out) { best_ms = -2.0; break; }
-      if (it == 0 && ms > 400.0) { best_ms = ms; break; }
-      if (it > 0 && ms < best_ms) best_ms = ms;
-    }
-    [prov release]; [opts release];
-    CFRelease(xpx); CFRelease(wpx); CFRelease(ypx);
-    return best_ms;
-  }
-}
-
-static void run_ane_nsplit_probe(void)
-{
-  static std::once_flag once;
-  std::call_once(once, []() {
-    const uint32_t M = 4352;
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-        "ANE-NSPLIT: 16384x6144[1x3=%.2f 2x3=%.2f 4x3=%.2f 8x3=%.2f 16x3=%.2f 8x2=%.2f 8x1=%.2f 16x1=%.2f] "
-        "6144x16384[1x4=%.2f 4x4=%.2f 6x4=%.2f 6x8=%.2f] 6144x6144[1x2=%.2f 3x2=%.2f 6x2=%.2f 6x1=%.2f]",
-        bench_tiled_mil(M,16384,6144,1,3), bench_tiled_mil(M,16384,6144,2,3), bench_tiled_mil(M,16384,6144,4,3),
-        bench_tiled_mil(M,16384,6144,8,3), bench_tiled_mil(M,16384,6144,16,3), bench_tiled_mil(M,16384,6144,8,2),
-        bench_tiled_mil(M,16384,6144,8,1), bench_tiled_mil(M,16384,6144,16,1),
-        bench_tiled_mil(M,6144,16384,1,4), bench_tiled_mil(M,6144,16384,4,4),
-        bench_tiled_mil(M,6144,16384,6,4), bench_tiled_mil(M,6144,16384,6,8),
-        bench_tiled_mil(M,6144,6144,1,2), bench_tiled_mil(M,6144,6144,3,2),
-        bench_tiled_mil(M,6144,6144,6,2), bench_tiled_mil(M,6144,6144,6,1));
-    ccv_nnc_mfa_log_message(buf);
-  });
-}
-
 extern "C" {
 
 ccv_nnc_mfa_ane_rowwise_coreml_cache_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_create(mtl_device_t* device)
@@ -1154,7 +1093,6 @@ ccv_nnc_mfa_ane_rowwise_coreml_cache_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_cre
   dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
   cache->preblit_cpu_queue = dispatch_queue_create("com.ccv.ane.preblit", attr);
   cache->preblit_mtl_queue = [(__bridge id<MTLDevice>)(void*)device newCommandQueue];
-  run_ane_nsplit_probe();
   return cache;
 }
 
