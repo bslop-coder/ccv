@@ -992,7 +992,7 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
   uint32_t preblit_N = 0;
   uint32_t preblit_K = 0;
   int preblit_slot = 1;
-  std::atomic<uint64_t> pb_wait_ns{0}, pb_map_ns{0}, pb_surf_ns{0}, pb_blit_ns{0};
+  std::atomic<uint64_t> pb_wait_ns{0}, pb_map_ns{0}, pb_surf_ns{0}, pb_blit_ns{0}, ane_wrap_ns{0};
   size_t preblit_scale_offset = 0;
   size_t preblit_scale_bytes = 0;
   int active_scale_slot = 0;
@@ -1108,56 +1108,23 @@ static void run_ane_int8_probe(void)
   static std::once_flag once;
   std::call_once(once, []() {
     @autoreleasepool {
-      NSString* const hdr = mil_header();
-      NSString* const p_i8 = @"    func main<ios19>(tensor<int8, [1, 1, 4096, 2048]> w, tensor<int8, [1, 1, 2048, 4096]> x) {\n"
-        @"        fp16 dq_s = const()[name = string(\"dq_s\"), val = fp16(0x1.0p-6)];\n"
-        @"        bool fls = const()[name = string(\"fls\"), val = bool(false)];\n"
-        @"        tensor<fp16, [1,1,2048,4096]> xh = dequantize(input = x, scale = dq_s)[name = string(\"xh\")];\n"
-        @"        tensor<fp16, [1,1,4096,2048]> wh = dequantize(input = w, scale = dq_s)[name = string(\"wh\")];\n";
-      NSString* const q_consts =
-        @"        string q_dt = const()[name = string(\"q_dt\"), val = string(\"int8\")];\n"
-        @"        fp16 q_s = const()[name = string(\"q_s\"), val = fp16(0x1.0p0)];\n"
-        @"        int8 q_zp = const()[name = string(\"q_zp\"), val = int8(0)];\n";
-      NSString* const m0 = [NSString stringWithFormat:@"%@%@        tensor<fp16, [1,1,4096,4096]> mm = matmul(transpose_x = fls, transpose_y = fls, x = wh, y = xh)[name = string(\"mm\")];\n    } -> (mm);\n}\n", hdr, p_i8];
-      NSString* const m1 = [NSString stringWithFormat:@"%@%@%@        tensor<fp16, [1,1,4096,4096]> m0 = matmul(transpose_x = fls, transpose_y = fls, x = wh, y = xh)[name = string(\"m0\")];\n        tensor<int8, [1,1,4096,4096]> mm = quantize(input = m0, output_dtype = q_dt, scale = q_s, zero_point = q_zp)[name = string(\"mm\")];\n    } -> (mm);\n}\n", hdr, p_i8, q_consts];
-      NSString* const m2 = [NSString stringWithFormat:@"%@%@%@        tensor<fp16, [1,1,4096,4096]> m0 = matmul(transpose_x = fls, transpose_y = fls, x = wh, y = xh)[name = string(\"m0\")];\n        tensor<int8, [1,1,4096,4096]> q0 = quantize(input = m0, output_dtype = q_dt, scale = q_s, zero_point = q_zp)[name = string(\"q0\")];\n        tensor<fp16, [1,1,4096,4096]> mm = dequantize(input = q0, scale = q_s)[name = string(\"mm\")];\n    } -> (mm);\n}\n", hdr, p_i8, q_consts];
-      NSString* const m3 = [NSString stringWithFormat:@"%@%@%@"
-        @"        tensor<int32, [4]> sx = const()[name = string(\"sx\"), val = tensor<int32, [4]>([1, 2048, 1, 4096])];\n"
-        @"        tensor<int32, [4]> sw = const()[name = string(\"sw\"), val = tensor<int32, [4]>([4096, 2048, 1, 1])];\n"
-        @"        tensor<int32, [4]> sy = const()[name = string(\"sy\"), val = tensor<int32, [4]>([1, 1, 4096, 4096])];\n"
-        @"        string cpty = const()[name = string(\"cpty\"), val = string(\"valid\")];\n"
-        @"        tensor<int32, [2]> cstr = const()[name = string(\"cstr\"), val = tensor<int32, [2]>([1, 1])];\n"
-        @"        tensor<int32, [4]> cpad = const()[name = string(\"cpad\"), val = tensor<int32, [4]>([0, 0, 0, 0])];\n"
-        @"        tensor<int32, [2]> cdil = const()[name = string(\"cdil\"), val = tensor<int32, [2]>([1, 1])];\n"
-        @"        int32 cgrp = const()[name = string(\"cgrp\"), val = int32(1)];\n"
-        @"        tensor<fp16, [1,2048,1,4096]> xr = reshape(shape = sx, x = xh)[name = string(\"xr\")];\n"
-        @"        tensor<fp16, [4096,2048,1,1]> wr = reshape(shape = sw, x = wh)[name = string(\"wr\")];\n"
-        @"        tensor<fp16, [1,4096,1,4096]> cv = conv(dilations = cdil, groups = cgrp, pad = cpad, pad_type = cpty, strides = cstr, weight = wr, x = xr)[name = string(\"cv\")];\n"
-        @"        tensor<int8, [1,4096,1,4096]> cq = quantize(input = cv, output_dtype = q_dt, scale = q_s, zero_point = q_zp)[name = string(\"cq\")];\n"
-        @"        tensor<int8, [1,1,4096,4096]> mm = reshape(shape = sy, x = cq)[name = string(\"mm\")];\n    } -> (mm);\n}\n", hdr, p_i8, q_consts];
-      NSString* const m4 = [NSString stringWithFormat:@"%@    func main<ios19>(tensor<fp16, [1, 1, 4096, 2048]> w, tensor<fp16, [1, 1, 2048, 4096]> x) {\n        bool fls = const()[name = string(\"fls\"), val = bool(false)];\n        tensor<fp16, [1,1,4096,4096]> mm = matmul(transpose_x = fls, transpose_y = fls, x = w, y = x)[name = string(\"mm\")];\n    } -> (mm);\n}\n", hdr];
-      NSMutableString* const m5 = [NSMutableString stringWithFormat:@"%@    func main<ios19>(tensor<int8, [1, 1, 2048, 2048]> w, tensor<int8, [1, 1, 2048, 4096]> x) {\n        fp16 dq_s = const()[name = string(\"dq_s\"), val = fp16(0x1.0p-6)];\n        bool fls = const()[name = string(\"fls\"), val = bool(false)];\n%@        tensor<fp16, [1,1,2048,2048]> wh = dequantize(input = w, scale = dq_s)[name = string(\"wh\")];\n", hdr, q_consts];
-      for (int i = 0; i < 4; ++i) {
-        NSString* const in_n = (i == 0) ? @"x" : [NSString stringWithFormat:@"q%d", i - 1];
-        NSString* const out_n = (i == 3) ? @"mm" : [NSString stringWithFormat:@"q%d", i];
-        [m5 appendFormat:@"        tensor<fp16, [1,1,2048,4096]> d%d = dequantize(input = %@, scale = dq_s)[name = string(\"d%d\")];\n", i, in_n, i];
-        [m5 appendFormat:@"        tensor<fp16, [1,1,2048,4096]> p%d = matmul(transpose_x = fls, transpose_y = fls, x = wh, y = d%d)[name = string(\"p%d\")];\n", i, i, i];
-        [m5 appendFormat:@"        tensor<int8, [1,1,2048,4096]> %@ = quantize(input = p%d, output_dtype = q_dt, scale = q_s, zero_point = q_zp)[name = string(\"%@\")];\n", out_n, i, out_n];
-      }
-      [m5 appendString:@"    } -> (mm);\n}\n"];
-      const double t0 = bench_mil_variant(m0, @{@"Ios19.dequantize":@2, @"Ios18.matmul":@1}, 4096, 4096, 2048, false, false);
-      const double t1 = bench_mil_variant(m1, @{@"Ios19.dequantize":@2, @"Ios18.matmul":@1, @"Ios17.quantize":@1}, 4096, 4096, 2048, false, true);
-      const double t2 = bench_mil_variant(m2, @{@"Ios19.dequantize":@3, @"Ios18.matmul":@1, @"Ios17.quantize":@1}, 4096, 4096, 2048, false, false);
-      const double t3 = bench_mil_variant(m3, @{@"Ios19.dequantize":@2, @"Ios18.conv":@1, @"Ios17.quantize":@1, @"Ios18.reshape":@3}, 4096, 4096, 2048, false, true);
-      const double t4 = bench_mil_variant(m4, @{@"Ios18.matmul":@1}, 4096, 4096, 2048, true, false);
-      const double t5 = bench_mil_variant(m5, @{@"Ios19.dequantize":@5, @"Ios18.matmul":@4, @"Ios17.quantize":@4}, 4096, 2048, 2048, false, true);
-      auto fmt = [](double ms, double gf) -> NSString* {
-        if (ms <= 0.0) return [NSString stringWithFormat:@"ERR(%.0f)", ms];
-        return [NSString stringWithFormat:@"%.2fms(%.1fT)", ms, gf / ms];
+      auto run_ks = [&](uint32_t M, uint32_t N, uint32_t K, uint32_t ks) -> double {
+        NSString* const mil = generate_dynamic_i8_two_input_matmul_scaled_mil(K, N, M, 1.0f / std::sqrt((float)K), ks);
+        NSDictionary* const hist = (ks == 1)
+            ? @{@"Ios19.dequantize":@2, @"Ios18.matmul":@1}
+            : @{@"Ios19.dequantize":@(ks * 2), @"Ios18.matmul":@(ks), @"Ios18.slice_by_size":@(ks * 2), @"Ios18.add":@(ks - 1)};
+        return bench_mil_variant(mil, hist, M, N, K, false, false);
       };
-      NSString* const msg = [NSString stringWithFormat:@"ANE-INT8-PROBE: V0=%@ V1=%@ V2=%@ V3=%@ V4=%@ V5=%@",
-          fmt(t0, 68.72), fmt(t1, 68.72), fmt(t2, 68.72), fmt(t3, 68.72), fmt(t4, 68.72), fmt(t5, 137.44)];
-      ccv_nnc_mfa_log_message(msg.UTF8String);
+      const uint32_t M = 4352;
+      double q1 = run_ks(M, 6144, 6144, 1), q2 = run_ks(M, 6144, 6144, 2), q3 = run_ks(M, 6144, 6144, 3), q4 = run_ks(M, 6144, 6144, 4);
+      double k1 = run_ks(M, 1536, 6144, 1), k2 = run_ks(M, 1536, 6144, 2), k4 = run_ks(M, 1536, 6144, 4);
+      double g2 = run_ks(M, 16384, 6144, 2), g3 = run_ks(M, 16384, 6144, 3), g4 = run_ks(M, 16384, 6144, 4);
+      double d4 = run_ks(M, 6144, 16384, 4), d8 = run_ks(M, 6144, 16384, 8);
+      char buf[384];
+      std::snprintf(buf, sizeof(buf),
+          "ANE-KSPLIT: 6144x6144[1=%.2f 2=%.2f 3=%.2f 4=%.2f] 1536x6144[1=%.2f 2=%.2f 4=%.2f] 16384x6144[2=%.2f 3=%.2f 4=%.2f] 6144x16384[4=%.2f 8=%.2f]",
+          q1, q2, q3, q4, k1, k2, k4, g2, g3, g4, d4, d8);
+      ccv_nnc_mfa_log_message(buf);
     }
   });
 }
@@ -1420,6 +1387,7 @@ int ccv_nnc_mfa_ane_rowwise_coreml_evaluate(
     NSString* const x_name = program ? (__bridge NSString*)program->x_name : nil;
     NSString* const w_name = program ? (__bridge NSString*)program->w_name : nil;
     NSString* const y_name = program ? (__bridge NSString*)program->y_name : nil;
+    const auto _ew0 = std::chrono::steady_clock::now();
     if (!cache || !program || !model || !cache->scratch.activation_surface || !cache->scratch.weight_surface ||
         !cache->scratch.output_surface || !x_name || !w_name || !y_name) {
       error = "CoreML rowwise program is missing runtime objects";
@@ -1465,6 +1433,8 @@ int ccv_nnc_mfa_ane_rowwise_coreml_evaluate(
         return 0;
       }
     }
+    const auto _ew1 = std::chrono::steady_clock::now();
+    cache->ane_wrap_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(_ew1 - _ew0).count(), std::memory_order_relaxed);
     id<MLFeatureProvider> const output_provider = [model predictionFromFeatures:input_provider options:opts error:&ns_error];
     [input_provider release];
     [opts release];
@@ -1663,6 +1633,10 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
     }
     cache->preblit_cv.notify_all();
   });
+}
+
+uint64_t ccv_nnc_mfa_ane_rowwise_coreml_consume_wrap_prof(ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache) {
+  return cache ? cache->ane_wrap_ns.exchange(0, std::memory_order_relaxed) : 0;
 }
 
 void ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit_prof(
