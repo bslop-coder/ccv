@@ -1012,6 +1012,136 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_program_s {
 
 extern "C" void ccv_nnc_mfa_log_message(const char* message);
 
+static NSString* generate_tiled_i8_matmul_mil(
+    const uint32_t K, const uint32_t N, const uint32_t M, const float dq_scale, const uint32_t n_split, const uint32_t k_split)
+{
+  if (n_split <= 1)
+    return generate_dynamic_i8_two_input_matmul_scaled_mil(K, N, M, dq_scale, k_split);
+  const uint32_t sn = N / n_split, sk = K / k_split;
+  NSMutableString* const mil = [NSMutableString stringWithString:mil_header()];
+  [mil appendFormat:@"    func main<ios19>(tensor<int8, [1, 1, %u, %u]> w, tensor<int8, [1, 1, %u, %u]> x) {\n", N, K, K, M];
+  [mil appendFormat:@"        fp16 dq_s = const()[name = string(\"dq_s\"), val = %@];\n", mil_fp16_literal(dq_scale)];
+  [mil appendString:@"        bool fls = const()[name = string(\"fls\"), val = bool(false)];\n"];
+  [mil appendString:@"        int32 cat_ax = const()[name = string(\"cat_ax\"), val = int32(2)];\n"];
+  [mil appendFormat:@"        tensor<int32, [4]> ws = const()[name = string(\"ws\"), val = tensor<int32, [4]>([1,1,%u,%u])];\n", sn, sk];
+  if (k_split > 1)
+    [mil appendFormat:@"        tensor<int32, [4]> xs = const()[name = string(\"xs\"), val = tensor<int32, [4]>([1,1,%u,%u])];\n", sk, M];
+  for (uint32_t ki = 0; ki < k_split; ++ki) {
+    if (k_split == 1) {
+      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> xh0 = dequantize(input = x, scale = dq_s)[name = string(\"xh0\")];\n", K, M];
+    } else {
+      [mil appendFormat:@"        tensor<int32, [4]> xb%u = const()[name = string(\"xb%u\"), val = tensor<int32, [4]>([0,0,%u,0])];\n", ki, ki, ki * sk];
+      [mil appendFormat:@"        tensor<int8, [1,1,%u,%u]> xq%u = slice_by_size(x = x, begin = xb%u, size = xs)[name = string(\"xq%u\")];\n", sk, M, ki, ki, ki];
+      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> xh%u = dequantize(input = xq%u, scale = dq_s)[name = string(\"xh%u\")];\n", sk, M, ki, ki, ki];
+    }
+  }
+  NSMutableArray<NSString*>* const n_outs = [NSMutableArray arrayWithCapacity:n_split];
+  for (uint32_t ni = 0; ni < n_split; ++ni) {
+    NSMutableArray<NSString*>* terms = [NSMutableArray arrayWithCapacity:k_split];
+    for (uint32_t ki = 0; ki < k_split; ++ki) {
+      [mil appendFormat:@"        tensor<int32, [4]> wb_%u_%u = const()[name = string(\"wb_%u_%u\"), val = tensor<int32, [4]>([0,0,%u,%u])];\n", ni, ki, ni, ki, ni * sn, ki * sk];
+      [mil appendFormat:@"        tensor<int8, [1,1,%u,%u]> wq_%u_%u = slice_by_size(x = w, begin = wb_%u_%u, size = ws)[name = string(\"wq_%u_%u\")];\n", sn, sk, ni, ki, ni, ki, ni, ki];
+      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> wh_%u_%u = dequantize(input = wq_%u_%u, scale = dq_s)[name = string(\"wh_%u_%u\")];\n", sn, sk, ni, ki, ni, ki, ni, ki];
+      [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> t_%u_%u = matmul(transpose_x = fls, transpose_y = fls, x = wh_%u_%u, y = xh%u)[name = string(\"t_%u_%u\")];\n", sn, M, ni, ki, ni, ki, ki, ni, ki];
+      [terms addObject:[NSString stringWithFormat:@"t_%u_%u", ni, ki]];
+    }
+    uint32_t si = 0;
+    while (terms.count > 1) {
+      NSMutableArray<NSString*>* const nxt = [NSMutableArray array];
+      for (NSUInteger i = 0; i < terms.count; i += 2) {
+        if (i + 1 < terms.count) {
+          NSString* const on = [NSString stringWithFormat:@"a_%u_%u", ni, si++];
+          [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> %@ = add(x = %@, y = %@)[name = string(\"%@\")];\n", sn, M, on, terms[i], terms[i + 1], on];
+          [nxt addObject:on];
+        } else {
+          [nxt addObject:terms[i]];
+        }
+      }
+      terms = nxt;
+    }
+    [n_outs addObject:terms[0]];
+  }
+  [mil appendFormat:@"        tensor<fp16, [1,1,%u,%u]> mm = concat(axis = cat_ax, interleave = fls, values = (%@))[name = string(\"mm\")];\n    } -> (mm);\n}\n", N, M, [n_outs componentsJoinedByString:@", "]];
+  return mil;
+}
+
+static double bench_tiled_mil(uint32_t M, uint32_t N, uint32_t K, uint32_t ns, uint32_t ks)
+{
+  @autoreleasepool {
+    NSString* const dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mlmodelc", [[NSUUID UUID] UUIDString]]];
+    NSFileManager* const fm = [NSFileManager defaultManager];
+    std::string err;
+    NSString* const mil = generate_tiled_i8_matmul_mil(K, N, M, 1.0f / std::sqrt((float)K), ns, ks);
+    NSMutableDictionary* const root = default_metadata_root();
+    root[@"inputSchema"] = @[schema_entry_for_name(@"x", "Int8", make_shape(1, 1, K, M)), schema_entry_for_name(@"w", "Int8", make_shape(1, 1, N, K))];
+    root[@"outputSchema"] = @[schema_entry_for_name(@"mm", "Float16", make_shape(1, 1, N, M))];
+    root[@"mlProgramOperationTypeHistogram"] = @{@"Ios19.dequantize":@(ks + ns * ks), @"Ios18.matmul":@(ns * ks)};
+    NSData* const jd = [NSJSONSerialization dataWithJSONObject:@[root] options:NSJSONWritingPrettyPrinted error:nil];
+    NSString* const md = [[[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] autorelease];
+    if (![fm createDirectoryAtPath:[dir stringByAppendingPathComponent:@"weights"] withIntermediateDirectories:YES attributes:nil error:nil] ||
+        ![synthesized_coremldata(K, N, M) writeToFile:[dir stringByAppendingPathComponent:@"coremldata.bin"] atomically:YES] ||
+        !write_text_file(mil, [dir stringByAppendingPathComponent:@"model.mil"], &err) ||
+        !write_text_file(md, [dir stringByAppendingPathComponent:@"metadata.json"], &err) ||
+        !write_text_file(build_manifest_json(@"model.mil", @"weights"), [dir stringByAppendingPathComponent:@"Manifest.json"], &err) ||
+        ![[NSData data] writeToFile:[dir stringByAppendingPathComponent:@"weights/weight.bin"] atomically:YES]) {
+      [fm removeItemAtPath:dir error:nil]; return -1.0;
+    }
+    MLModelConfiguration* const cfg = [[[MLModelConfiguration alloc] init] autorelease];
+    cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+    NSError* ns_err = nil;
+    MLModel* const model = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:dir] configuration:cfg error:&ns_err];
+    [fm removeItemAtPath:dir error:nil];
+    if (!model) return -1.0;
+    CVPixelBufferRef xpx = create_pixel_buffer_for_dimensions(M, K, MLMultiArrayDataTypeInt8, &err);
+    CVPixelBufferRef wpx = create_pixel_buffer_for_dimensions(K, N, MLMultiArrayDataTypeInt8, &err);
+    CVPixelBufferRef ypx = create_pixel_buffer_for_dimensions(M, N, MLMultiArrayDataTypeFloat16, &err);
+    if (!xpx || !wpx || !ypx) { if (xpx) CFRelease(xpx); if (wpx) CFRelease(wpx); if (ypx) CFRelease(ypx); return -1.0; }
+    for (CVPixelBufferRef px : {xpx, wpx}) {
+      CVPixelBufferLockBaseAddress(px, 0);
+      std::memset(CVPixelBufferGetBaseAddress(px), 0x11, CVPixelBufferGetDataSize(px));
+      CVPixelBufferUnlockBaseAddress(px, 0);
+    }
+    MLMultiArray* xa = create_multiarray_with_pixel_buffer(xpx, make_shape(1, 1, K, M), &err);
+    MLMultiArray* wa = create_multiarray_with_pixel_buffer(wpx, make_shape(1, 1, N, K), &err);
+    MLMultiArray* ya = create_multiarray_with_pixel_buffer(ypx, make_shape(1, 1, N, M), &err);
+    MLDictionaryFeatureProvider* prov = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"x":[MLFeatureValue featureValueWithMultiArray:xa], @"w":[MLFeatureValue featureValueWithMultiArray:wa]} error:&ns_err];
+    MLPredictionOptions* opts = [[MLPredictionOptions alloc] init];
+    if (output_backing_key_supported()) [opts setOutputBackings:@{@"mm":ya}];
+    double best_ms = 1e9;
+    for (int it = 0; it < 4; ++it) {
+      const auto t0 = std::chrono::steady_clock::now();
+      id<MLFeatureProvider> out = [model predictionFromFeatures:prov options:opts error:&ns_err];
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (!out) { best_ms = -2.0; break; }
+      if (it == 0 && ms > 400.0) { best_ms = ms; break; }
+      if (it > 0 && ms < best_ms) best_ms = ms;
+    }
+    [prov release]; [opts release];
+    CFRelease(xpx); CFRelease(wpx); CFRelease(ypx);
+    return best_ms;
+  }
+}
+
+static void run_ane_nsplit_probe(void)
+{
+  static std::once_flag once;
+  std::call_once(once, []() {
+    const uint32_t M = 4352;
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+        "ANE-NSPLIT: 16384x6144[1x3=%.2f 2x3=%.2f 4x3=%.2f 8x3=%.2f 16x3=%.2f 8x2=%.2f 8x1=%.2f 16x1=%.2f] "
+        "6144x16384[1x4=%.2f 4x4=%.2f 6x4=%.2f 6x8=%.2f] 6144x6144[1x2=%.2f 3x2=%.2f 6x2=%.2f 6x1=%.2f]",
+        bench_tiled_mil(M,16384,6144,1,3), bench_tiled_mil(M,16384,6144,2,3), bench_tiled_mil(M,16384,6144,4,3),
+        bench_tiled_mil(M,16384,6144,8,3), bench_tiled_mil(M,16384,6144,16,3), bench_tiled_mil(M,16384,6144,8,2),
+        bench_tiled_mil(M,16384,6144,8,1), bench_tiled_mil(M,16384,6144,16,1),
+        bench_tiled_mil(M,6144,16384,1,4), bench_tiled_mil(M,6144,16384,4,4),
+        bench_tiled_mil(M,6144,16384,6,4), bench_tiled_mil(M,6144,16384,6,8),
+        bench_tiled_mil(M,6144,6144,1,2), bench_tiled_mil(M,6144,6144,3,2),
+        bench_tiled_mil(M,6144,6144,6,2), bench_tiled_mil(M,6144,6144,6,1));
+    ccv_nnc_mfa_log_message(buf);
+  });
+}
+
 extern "C" {
 
 ccv_nnc_mfa_ane_rowwise_coreml_cache_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_create(mtl_device_t* device)
@@ -1024,6 +1154,7 @@ ccv_nnc_mfa_ane_rowwise_coreml_cache_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_cre
   dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
   cache->preblit_cpu_queue = dispatch_queue_create("com.ccv.ane.preblit", attr);
   cache->preblit_mtl_queue = [(__bridge id<MTLDevice>)(void*)device newCommandQueue];
+  run_ane_nsplit_probe();
   return cache;
 }
 
