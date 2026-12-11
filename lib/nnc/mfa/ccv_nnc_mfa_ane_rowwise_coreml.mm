@@ -1079,18 +1079,17 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_program_s {
 
 extern "C" void ccv_nnc_mfa_log_message(const char* message);
 
-static double bench_attn_mil(NSString* mil, NSDictionary* hist, uint32_t H, uint32_t S, uint32_t D, MLComputeUnits cu)
+static double bench_attn_gqa(NSString* mil, NSDictionary* hist, NSArray<NSNumber*>* qs, NSArray<NSNumber*>* ks)
 {
   @autoreleasepool {
     NSString* const dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mlmodelc", [[NSUUID UUID] UUIDString]]];
     NSFileManager* const fm = [NSFileManager defaultManager];
     std::string err;
-    NSArray<NSNumber*>* const shp = make_shape(1, H, S, D);
     NSMutableData* const pl = [NSMutableData data];
-    append_coremldata_feature_entry(pl, 0x0a, @"q", shp, 0x10010);
-    append_coremldata_feature_entry(pl, 0x0a, @"k", shp, 0x10010);
-    append_coremldata_feature_entry(pl, 0x0a, @"v", shp, 0x10010);
-    append_coremldata_feature_entry(pl, 0x52, @"mm", shp, 0x10010);
+    append_coremldata_feature_entry(pl, 0x0a, @"q", qs, 0x10010);
+    append_coremldata_feature_entry(pl, 0x0a, @"k", ks, 0x10010);
+    append_coremldata_feature_entry(pl, 0x0a, @"v", ks, 0x10010);
+    append_coremldata_feature_entry(pl, 0x52, @"mm", qs, 0x10010);
     [pl appendBytes:kCoreMLToolsCoreMLDataMetadataField length:sizeof(kCoreMLToolsCoreMLDataMetadataField)];
     NSMutableData* const cd = [NSMutableData dataWithBytes:kManualCoreMLDataHeader length:sizeof(kManualCoreMLDataHeader)];
     const uint64_t plen = (uint64_t)pl.length;
@@ -1100,8 +1099,8 @@ static double bench_attn_mil(NSString* mil, NSDictionary* hist, uint32_t H, uint
     [cd appendData:pl];
     [cd appendBytes:kManualCoreMLDataTrailer length:sizeof(kManualCoreMLDataTrailer)];
     NSMutableDictionary* const root = default_metadata_root();
-    root[@"inputSchema"] = @[schema_entry_for_name(@"q", "Float16", shp), schema_entry_for_name(@"k", "Float16", shp), schema_entry_for_name(@"v", "Float16", shp)];
-    root[@"outputSchema"] = @[schema_entry_for_name(@"mm", "Float16", shp)];
+    root[@"inputSchema"] = @[schema_entry_for_name(@"q", "Float16", qs), schema_entry_for_name(@"k", "Float16", ks), schema_entry_for_name(@"v", "Float16", ks)];
+    root[@"outputSchema"] = @[schema_entry_for_name(@"mm", "Float16", qs)];
     root[@"mlProgramOperationTypeHistogram"] = hist;
     NSData* const jd = [NSJSONSerialization dataWithJSONObject:@[root] options:NSJSONWritingPrettyPrinted error:nil];
     NSString* const md = [[[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] autorelease];
@@ -1114,14 +1113,14 @@ static double bench_attn_mil(NSString* mil, NSDictionary* hist, uint32_t H, uint
       [fm removeItemAtPath:dir error:nil]; return -1.0;
     }
     MLModelConfiguration* const cfg = [[[MLModelConfiguration alloc] init] autorelease];
-    cfg.computeUnits = cu;
+    cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
     NSError* ns_err = nil;
     MLModel* const model = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:dir] configuration:cfg error:&ns_err];
     [fm removeItemAtPath:dir error:nil];
     if (!model) return -1.0;
-    MLMultiArray* qa = [[[MLMultiArray alloc] initWithShape:shp dataType:MLMultiArrayDataTypeFloat16 error:&ns_err] autorelease];
-    MLMultiArray* ka = [[[MLMultiArray alloc] initWithShape:shp dataType:MLMultiArrayDataTypeFloat16 error:&ns_err] autorelease];
-    MLMultiArray* va = [[[MLMultiArray alloc] initWithShape:shp dataType:MLMultiArrayDataTypeFloat16 error:&ns_err] autorelease];
+    MLMultiArray* qa = [[[MLMultiArray alloc] initWithShape:qs dataType:MLMultiArrayDataTypeFloat16 error:&ns_err] autorelease];
+    MLMultiArray* ka = [[[MLMultiArray alloc] initWithShape:ks dataType:MLMultiArrayDataTypeFloat16 error:&ns_err] autorelease];
+    MLMultiArray* va = [[[MLMultiArray alloc] initWithShape:ks dataType:MLMultiArrayDataTypeFloat16 error:&ns_err] autorelease];
     if (!qa || !ka || !va) return -1.0;
     for (MLMultiArray* a in @[qa, ka, va]) std::memset(a.dataPointer, 0x11, (size_t)a.count * 2);
     MLDictionaryFeatureProvider* prov = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"q":[MLFeatureValue featureValueWithMultiArray:qa], @"k":[MLFeatureValue featureValueWithMultiArray:ka], @"v":[MLFeatureValue featureValueWithMultiArray:va]} error:&ns_err];
@@ -1132,7 +1131,7 @@ static double bench_attn_mil(NSString* mil, NSDictionary* hist, uint32_t H, uint
       id<MLFeatureProvider> out = [model predictionFromFeatures:prov options:opts error:&ns_err];
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       if (!out) { best_ms = -2.0; break; }
-      if (it == 0 && ms > 150.0) { best_ms = ms; break; }
+      if (it == 0 && ms > 400.0) { best_ms = ms; break; }
       if (it > 0 && ms < best_ms) best_ms = ms;
     }
     [prov release]; [opts release];
@@ -1146,45 +1145,53 @@ static void run_ane_attn_probe(void)
   std::call_once(once, []() {
     @autoreleasepool {
       NSString* const hdr = mil_header();
-      NSString* const a0 = [NSString stringWithFormat:@"%@    func main<ios19>(tensor<fp16, [1, 4, 4096, 128]> q, tensor<fp16, [1, 4, 4096, 128]> k, tensor<fp16, [1, 4, 4096, 128]> v) {\n        tensor<fp16, [1,4,4096,128]> mm = scaled_dot_product_attention(query = q, key = k, value = v)[name = string(\"mm\")];\n    } -> (mm);\n}\n", hdr];
-      NSMutableString* const a1 = [NSMutableString stringWithFormat:@"%@    func main<ios19>(tensor<fp16, [1, 4, 4096, 128]> q, tensor<fp16, [1, 4, 4096, 128]> k, tensor<fp16, [1, 4, 4096, 128]> v) {\n        int32 cax = const()[name = string(\"cax\"), val = int32(2)];\n        bool fls = const()[name = string(\"fls\"), val = bool(false)];\n        tensor<int32, [4]> sz = const()[name = string(\"sz\"), val = tensor<int32, [4]>([1,4,256,128])];\n", hdr];
-      NSMutableArray* a1_outs = [NSMutableArray array];
-      for (int i = 0; i < 16; ++i) {
-        [a1 appendFormat:@"        tensor<int32, [4]> b%d = const()[name = string(\"b%d\"), val = tensor<int32, [4]>([0,0,%d,0])];\n", i, i, i * 256];
-        [a1 appendFormat:@"        tensor<fp16, [1,4,256,128]> q%d = slice_by_size(x = q, begin = b%d, size = sz)[name = string(\"q%d\")];\n", i, i, i];
-        [a1 appendFormat:@"        tensor<fp16, [1,4,256,128]> o%d = scaled_dot_product_attention(query = q%d, key = k, value = v)[name = string(\"o%d\")];\n", i, i, i];
-        [a1_outs addObject:[NSString stringWithFormat:@"o%d", i]];
-      }
-      [a1 appendFormat:@"        tensor<fp16, [1,4,4096,128]> mm = concat(axis = cax, interleave = fls, values = (%@))[name = string(\"mm\")];\n    } -> (mm);\n}\n", [a1_outs componentsJoinedByString:@", "]];
-      auto mk_dec = [&](bool chan_sm) {
-        NSMutableString* m = [NSMutableString stringWithFormat:@"%@    func main<ios19>(tensor<fp16, [1, 1, 4096, 128]> q, tensor<fp16, [1, 1, 4096, 128]> k, tensor<fp16, [1, 1, 4096, 128]> v) {\n        bool fls = const()[name = string(\"fls\"), val = bool(false)];\n        int32 cax = const()[name = string(\"cax\"), val = int32(2)];\n        int32 sax = const()[name = string(\"sax\"), val = int32(%d)];\n        fp16 sc = const()[name = string(\"sc\"), val = fp16(0x1.6a1p-4)];\n        tensor<int32, [4]> pm = const()[name = string(\"pm\"), val = tensor<int32, [4]>([0,1,3,2])];\n        tensor<int32, [4]> pmc = const()[name = string(\"pmc\"), val = tensor<int32, [4]>([0,3,1,2])];\n        tensor<int32, [4]> pmb = const()[name = string(\"pmb\"), val = tensor<int32, [4]>([0,2,3,1])];\n        tensor<int32, [4]> sz = const()[name = string(\"sz\"), val = tensor<int32, [4]>([1,1,512,128])];\n        tensor<fp16, [1,1,128,4096]> kt = transpose(perm = pm, x = k)[name = string(\"kt\")];\n", hdr, chan_sm ? 1 : 3];
-        NSMutableArray* outs = [NSMutableArray array];
-        for (int i = 0; i < 8; ++i) {
-          [m appendFormat:@"        tensor<int32, [4]> b%d = const()[name = string(\"b%d\"), val = tensor<int32, [4]>([0,0,%d,0])];\n", i, i, i * 512];
-          [m appendFormat:@"        tensor<fp16, [1,1,512,128]> q%d = slice_by_size(x = q, begin = b%d, size = sz)[name = string(\"q%d\")];\n", i, i, i];
-          [m appendFormat:@"        tensor<fp16, [1,1,512,4096]> s%d = matmul(transpose_x = fls, transpose_y = fls, x = q%d, y = kt)[name = string(\"s%d\")];\n", i, i, i];
-          [m appendFormat:@"        tensor<fp16, [1,1,512,4096]> m%d = mul(x = s%d, y = sc)[name = string(\"m%d\")];\n", i, i, i];
-          if (chan_sm) {
-            [m appendFormat:@"        tensor<fp16, [1,4096,1,512]> t%d = transpose(perm = pmc, x = m%d)[name = string(\"t%d\")];\n", i, i, i];
-            [m appendFormat:@"        tensor<fp16, [1,4096,1,512]> p%d = softmax(axis = sax, x = t%d)[name = string(\"p%d\")];\n", i, i, i];
-            [m appendFormat:@"        tensor<fp16, [1,1,512,4096]> u%d = transpose(perm = pmb, x = p%d)[name = string(\"u%d\")];\n", i, i, i];
-            [m appendFormat:@"        tensor<fp16, [1,1,512,128]> o%d = matmul(transpose_x = fls, transpose_y = fls, x = u%d, y = v)[name = string(\"o%d\")];\n", i, i, i];
+      auto mk_gqa = [&](uint32_t hq, uint32_t hk, uint32_t R, uint32_t sl, bool nhwc) {
+        NSMutableString* m = [NSMutableString stringWithFormat:@"%@    func main<ios19>(tensor<fp16, [1, %u, %u, 128]> q, tensor<fp16, [1, %u, %u, 128]> k, tensor<fp16, [1, %u, %u, 128]> v) {\n",
+          hdr, nhwc ? R : hq, nhwc ? hq : R, nhwc ? R : hk, nhwc ? hk : R, nhwc ? R : hk, nhwc ? hk : R];
+        [m appendString:@"        bool fls = const()[name = string(\"fls\"), val = bool(false)];\n        int32 cax = const()[name = string(\"cax\"), val = int32(2)];\n        int32 sax = const()[name = string(\"sax\"), val = int32(3)];\n        fp16 sc = const()[name = string(\"sc\"), val = fp16(0x1.6a1p-4)];\n        tensor<int32, [4]> pm = const()[name = string(\"pm\"), val = tensor<int32, [4]>([0,1,3,2])];\n"];
+        if (nhwc) {
+          [m appendFormat:@"        tensor<int32, [4]> p2c = const()[name = string(\"p2c\"), val = tensor<int32, [4]>([0,2,1,3])];\n        tensor<fp16, [1,%u,%u,128]> qn = transpose(perm = p2c, x = q)[name = string(\"qn\")];\n        tensor<fp16, [1,%u,%u,128]> kn = transpose(perm = p2c, x = k)[name = string(\"kn\")];\n        tensor<fp16, [1,%u,%u,128]> vn = transpose(perm = p2c, x = v)[name = string(\"vn\")];\n", hq, R, hk, R, hk, R];
+          [m appendFormat:@"        tensor<fp16, [1,%u,%u,128]> qs = mul(x = qn, y = sc)[name = string(\"qs\")];\n", hq, R];
+          if (hq != hk) {
+            [m appendFormat:@"        int32 kax = const()[name = string(\"kax\"), val = int32(1)];\n        tensor<int32, [4]> kr1 = const()[name = string(\"kr1\"), val = tensor<int32, [4]>([%u,1,%u,128])];\n        tensor<int32, [4]> kr2 = const()[name = string(\"kr2\"), val = tensor<int32, [4]>([1,%u,%u,128])];\n", hk, R, hq, R];
+            [m appendFormat:@"        tensor<fp16, [%u,1,%u,128]> k4 = reshape(shape = kr1, x = kn)[name = string(\"k4\")];\n        tensor<fp16, [%u,%u,%u,128]> k4c = concat(axis = kax, interleave = fls, values = (k4,k4,k4,k4))[name = string(\"k4c\")];\n        tensor<fp16, [1,%u,%u,128]> kx = reshape(shape = kr2, x = k4c)[name = string(\"kx\")];\n", hk, R, hk, hq/hk, R, hq, R];
+            [m appendFormat:@"        tensor<fp16, [%u,1,%u,128]> v4 = reshape(shape = kr1, x = vn)[name = string(\"v4\")];\n        tensor<fp16, [%u,%u,%u,128]> v4c = concat(axis = kax, interleave = fls, values = (v4,v4,v4,v4))[name = string(\"v4c\")];\n        tensor<fp16, [1,%u,%u,128]> vx = reshape(shape = kr2, x = v4c)[name = string(\"vx\")];\n", hk, R, hk, hq/hk, R, hq, R];
+            [m appendFormat:@"        tensor<fp16, [1,%u,128,%u]> kt = transpose(perm = pm, x = kx)[name = string(\"kt\")];\n", hq, R];
           } else {
-            [m appendFormat:@"        tensor<fp16, [1,1,512,4096]> p%d = softmax(axis = sax, x = m%d)[name = string(\"p%d\")];\n", i, i, i];
-            [m appendFormat:@"        tensor<fp16, [1,1,512,128]> o%d = matmul(transpose_x = fls, transpose_y = fls, x = p%d, y = v)[name = string(\"o%d\")];\n", i, i, i];
+            [m appendFormat:@"        tensor<fp16, [1,%u,128,%u]> kt = transpose(perm = pm, x = kn)[name = string(\"kt\")];\n", hk, R];
           }
-          [outs addObject:[NSString stringWithFormat:@"o%d", i]];
+        } else {
+          [m appendFormat:@"        tensor<fp16, [1,%u,%u,128]> qs = mul(x = q, y = sc)[name = string(\"qs\")];\n        tensor<fp16, [1,%u,128,%u]> kt = transpose(perm = pm, x = k)[name = string(\"kt\")];\n", hq, R, hk, R];
         }
-        [m appendFormat:@"        tensor<fp16, [1,1,4096,128]> mm = concat(axis = cax, interleave = fls, values = (%@))[name = string(\"mm\")];\n    } -> (mm);\n}\n", [outs componentsJoinedByString:@", "]];
+        NSString* const vn_str = nhwc ? (hq != hk ? @"vx" : @"vn") : @"v";
+        NSMutableArray* outs = [NSMutableArray array];
+        int idx = 0;
+        for (uint32_t off = 0; off < R; off += sl, ++idx) {
+          const uint32_t cur = std::min(sl, R - off);
+          [m appendFormat:@"        tensor<int32, [4]> sz%d = const()[name = string(\"sz%d\"), val = tensor<int32, [4]>([1,%u,%u,128])];\n        tensor<int32, [4]> b%d = const()[name = string(\"b%d\"), val = tensor<int32, [4]>([0,0,%u,0])];\n", idx, idx, hq, cur, idx, idx, off];
+          [m appendFormat:@"        tensor<fp16, [1,%u,%u,128]> q%d = slice_by_size(x = qs, begin = b%d, size = sz%d)[name = string(\"q%d\")];\n", hq, cur, idx, idx, idx, idx];
+          [m appendFormat:@"        tensor<fp16, [1,%u,%u,%u]> s%d = matmul(transpose_x = fls, transpose_y = fls, x = q%d, y = kt)[name = string(\"s%d\")];\n", hq, cur, R, idx, idx, idx];
+          [m appendFormat:@"        tensor<fp16, [1,%u,%u,%u]> p%d = softmax(axis = sax, x = s%d)[name = string(\"p%d\")];\n", hq, cur, R, idx, idx, idx];
+          [m appendFormat:@"        tensor<fp16, [1,%u,%u,128]> o%d = matmul(transpose_x = fls, transpose_y = fls, x = p%d, y = %@)[name = string(\"o%d\")];\n", hq, cur, idx, idx, vn_str, idx];
+          [outs addObject:[NSString stringWithFormat:@"o%d", idx]];
+        }
+        if (nhwc) {
+          [m appendFormat:@"        tensor<fp16, [1,%u,%u,128]> mc = concat(axis = cax, interleave = fls, values = (%@))[name = string(\"mc\")];\n        tensor<fp16, [1,%u,%u,128]> mm = transpose(perm = p2c, x = mc)[name = string(\"mm\")];\n    } -> (mm);\n}\n", hq, R, [outs componentsJoinedByString:@", "], R, hq];
+        } else {
+          [m appendFormat:@"        tensor<fp16, [1,%u,%u,128]> mm = concat(axis = cax, interleave = fls, values = (%@))[name = string(\"mm\")];\n    } -> (mm);\n}\n", hq, R, [outs componentsJoinedByString:@", "]];
+        }
         return m;
       };
-      const double t0 = bench_attn_mil(a0, @{@"Ios18.scaled_dot_product_attention":@1}, 4, 4096, 128, MLComputeUnitsCPUAndNeuralEngine);
-      const double t1 = bench_attn_mil(a1, @{@"Ios18.scaled_dot_product_attention":@16, @"Ios18.slice_by_size":@16}, 4, 4096, 128, MLComputeUnitsCPUAndNeuralEngine);
-      const double t2 = bench_attn_mil(mk_dec(false), @{@"Ios18.matmul":@16, @"Ios15.softmax":@8}, 1, 4096, 128, MLComputeUnitsCPUAndNeuralEngine);
-      const double t3 = bench_attn_mil(mk_dec(true), @{@"Ios18.matmul":@16, @"Ios15.softmax":@8}, 1, 4096, 128, MLComputeUnitsCPUAndNeuralEngine);
-      const double t4 = bench_attn_mil(a0, @{@"Ios18.scaled_dot_product_attention":@1}, 4, 4096, 128, MLComputeUnitsAll);
-      char buf[256];
-      std::snprintf(buf, sizeof(buf), "ANE-ATTN-PROBE: sdpa4=%.2fms sdpa4_sq=%.2fms dec1_ax3=%.2fms dec1_ax1=%.2fms all4=%.2fms", t0, t1, t2, t3, t4);
+      const uint32_t R = 4113;
+      double p0 = bench_attn_gqa(mk_gqa(1, 1, R, 512, false), @{@"Ios18.matmul":@16, @"Ios15.softmax":@8}, make_shape(1,1,R,128), make_shape(1,1,R,128));
+      double p1 = bench_attn_gqa(mk_gqa(1, 1, R, 256, false), @{@"Ios18.matmul":@34, @"Ios15.softmax":@17}, make_shape(1,1,R,128), make_shape(1,1,R,128));
+      double p2 = bench_attn_gqa(mk_gqa(1, 1, R, 128, false), @{@"Ios18.matmul":@66, @"Ios15.softmax":@33}, make_shape(1,1,R,128), make_shape(1,1,R,128));
+      double p3 = bench_attn_gqa(mk_gqa(4, 1, R, 256, false), @{@"Ios18.matmul":@34, @"Ios15.softmax":@17}, make_shape(1,4,R,128), make_shape(1,1,R,128));
+      double p4 = bench_attn_gqa(mk_gqa(4, 1, R, 128, false), @{@"Ios18.matmul":@66, @"Ios15.softmax":@33}, make_shape(1,4,R,128), make_shape(1,1,R,128));
+      double p5 = bench_attn_gqa(mk_gqa(48, 12, R, 256, true), @{@"Ios18.matmul":@34, @"Ios15.softmax":@17}, make_shape(1,R,48,128), make_shape(1,R,12,128));
+      char buf[320];
+      std::snprintf(buf, sizeof(buf), "ANE-ATTN-GQA(4113): h1_512=%.2f(x48=%.0f) h1_256=%.2f(x48=%.0f) h1_128=%.2f(x48=%.0f) gqa4_256=%.2f(x12=%.0f) gqa4_128=%.2f(x12=%.0f) all48_256=%.2f",
+          p0, p0*48, p1, p1*48, p2, p2*48, p3, p3*12, p4, p4*12, p5);
       ccv_nnc_mfa_log_message(buf);
     }
   });
