@@ -5,6 +5,8 @@
 #include <nnc/ccv_nnc_internal.h>
 #include <nnc/mps/ccv_nnc_mps.h>
 
+extern int ccv_nnc_mfa_run_ane_attention(ccv_nnc_mfa_context_t* context, mtl_buffer_t* q, size_t q_offset, mtl_buffer_t* k, size_t k_offset, mtl_buffer_t* v, size_t v_offset, mtl_buffer_t* o, size_t o_offset, uint32_t R, uint32_t C, uint32_t Hq, uint32_t Hk, uint32_t D, float scale, ccv_nnc_stream_context_t* stream_context);
+
 typedef struct {
 	int subtype;
 	ccv_nnc_mfa_depalettize_params_t depalettize_params;
@@ -442,6 +444,20 @@ static int _ccv_nnc_scaled_dot_product_attention_forw_mps(const ccv_nnc_cmd_t cm
 			params.batch_dims_mask[0] = attn_mask ? amdim[0] : batch_size;
 			params.batch_dims_mask[1] = 0;
 		}
+		if (!weights && !bias && !lse && !attn_mask && !is_varlen && !attention_sinks &&
+			relative_bias_extent == 0 && sliding_window == 0 && batch_size == 1 &&
+			mtl_data_type == 16 && D == 128 && R == C && R >= 1024 &&
+			Hk > 0 && Hk <= 12 && (Hq % Hk) == 0 && (Hq / Hk) <= 4 &&
+			!cmd.info.scaled_dot_product_attention.is_causal &&
+			(!getenv("DTO_ANE_MODE") || atoi(getenv("DTO_ANE_MODE")) != 2) &&
+			ccv_nnc_mfa_run_ane_attention(context,
+				mpgetbuffer((ccv_nnc_tensor_t*)q), q->dataof,
+				mpgetbuffer((ccv_nnc_tensor_t*)k), k->dataof,
+				mpgetbuffer((ccv_nnc_tensor_t*)v), v->dataof,
+				mpgetbuffer((ccv_nnc_tensor_t*)o), o->dataof,
+				(uint32_t)R, (uint32_t)C, (uint32_t)Hq, (uint32_t)Hk, (uint32_t)D,
+				cmd.info.scaled_dot_product_attention.scale, stream_context))
+			return CCV_NNC_EXEC_SUCCESS;
 		ccv_nnc_mfa_prepare_attention(context, params);
 		const int _attn_prof = (METAL_LOG_LEVEL(context) >= 2 && stream_context);
 		if (_attn_prof)

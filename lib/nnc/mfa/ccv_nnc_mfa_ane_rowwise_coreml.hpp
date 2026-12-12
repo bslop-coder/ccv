@@ -82,6 +82,15 @@ int ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(
 void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
     int fd, off_t file_offset, uint32_t N, uint32_t K, size_t scale_offset, size_t scale_bytes);
+uint64_t ccv_nnc_mfa_ane_rowwise_coreml_consume_attn_prof(ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache);
+int ccv_nnc_mfa_ane_rowwise_coreml_run_gqa_attention(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
+    mtl_buffer_t* q, size_t q_offset,
+    mtl_buffer_t* k, size_t k_offset,
+    mtl_buffer_t* v, size_t v_offset,
+    mtl_buffer_t* o, size_t o_offset,
+    uint32_t R, uint32_t C, uint32_t Hq, uint32_t Hk, uint32_t D,
+    float scale, ccv_nnc_stream_context_t* stream_context);
 void ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit_prof(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
     uint64_t* wait_ns_out, uint64_t* map_ns_out, uint64_t* surf_ns_out, uint64_t* blit_ns_out);

@@ -43,6 +43,14 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
     ccv_nnc_stream_context_t* stream_context);
 int ccv_nnc_mfa_ane_rowwise_preblit_matches(
     ccv_nnc_mfa_context_t* context, int fd, int64_t file_offset, uint32_t N, uint32_t K, uint32_t data_type);
+int ccv_nnc_mfa_run_ane_attention(
+    ccv_nnc_mfa_context_t* context,
+    mtl_buffer_t* q, size_t q_offset,
+    mtl_buffer_t* k, size_t k_offset,
+    mtl_buffer_t* v, size_t v_offset,
+    mtl_buffer_t* o, size_t o_offset,
+    uint32_t R, uint32_t C, uint32_t Hq, uint32_t Hk, uint32_t D,
+    float scale, ccv_nnc_stream_context_t* stream_context);
 int ccv_nnc_mfa_run_ane_rowwise_gemm_preblit(
     ccv_nnc_mfa_context_t* context,
     ccv_nnc_mfa_ane_rowwise_gemm_params_t params,

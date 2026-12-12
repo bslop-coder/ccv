@@ -1510,15 +1510,16 @@ static int run_ane_rowwise_gemm_impl(
       ccv_nnc_mps_consume_file_prof(&f_ns, &f_calls, &f_bytes);
       const uint64_t tot_gpu_ns = ccv_nnc_mps_consume_gpu_prof();
       const uint64_t attn_gpu_ns = ccv_nnc_mps_consume_attn_gpu_prof();
+      const uint64_t ane_attn_ns = ccv_nnc_mfa_ane_rowwise_coreml_consume_attn_prof(cache);
       ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit_prof(cache, &w_ns, &m_ns, &s_ns, &b_ns);
       const double wall_ms = std::chrono::duration<double, std::milli>(_at3 - abatch_start).count();
       const double out_ms = wall_ms - (ap_ms + apb_ms + aq_ms + aa_ms + ad_ms);
       char pmsg[416];
       std::snprintf(pmsg, sizeof(pmsg),
-          "ANE-ONLY #%llu (flags=0x%llx preblit=%llu/168): wall=%.0fms | mmap=%.0fms(%llu,%.1fGB) prep=%.0fms pb_wait=%.0fms(cv=%.0fms) q_wait=%.0fms(gpu=%.0fms,tot=%.0fms,attn=%.0fms) ane=%.0fms deq=%.0fms out=%.0fms | pb(map=%.0fms surf=%.0fms blit=%.0fms)",
+          "ANE-ONLY #%llu (flags=0x%llx preblit=%llu/168): wall=%.0fms | mmap=%.0fms(%llu,%.1fGB) prep=%.0fms pb_wait=%.0fms(cv=%.0fms) q_wait=%.0fms(gpu=%.0fms,tot=%.0fms,attn=%.0fms) ane=%.0fms deq=%.0fms out=%.0fms(aa=%.0fms) | pb(map=%.0fms surf=%.0fms blit=%.0fms)",
           (unsigned long long)++abatch, (unsigned long long)ccv_nnc_flags(), (unsigned long long)preblit_hits, wall_ms,
           f_ns * 1e-6, (unsigned long long)f_calls, f_bytes / 1e9,
-          ap_ms, apb_ms, w_ns * 1e-6, aq_ms, agpu_ms, tot_gpu_ns * 1e-6, attn_gpu_ns * 1e-6, aa_ms, ad_ms, out_ms,
+          ap_ms, apb_ms, w_ns * 1e-6, aq_ms, agpu_ms, tot_gpu_ns * 1e-6, attn_gpu_ns * 1e-6, aa_ms, ad_ms, out_ms, ane_attn_ns * 1e-6,
           m_ns * 1e-6, s_ns * 1e-6, b_ns * 1e-6);
       ccv_nnc_mfa_log_message(pmsg);
       ap_ms = apb_ms = aq_ms = agpu_ms = aa_ms = ad_ms = 0;
@@ -1541,6 +1542,23 @@ int ccv_nnc_mfa_run_ane_rowwise_gemm(
     ccv_nnc_stream_context_t* const stream_context)
 {
   return run_ane_rowwise_gemm_impl(context, params, tensors, tensor_offsets, stream_context, -1, 0);
+}
+
+int ccv_nnc_mfa_run_ane_attention(
+    ccv_nnc_mfa_context_t* const context,
+    mtl_buffer_t* const q, const size_t q_offset,
+    mtl_buffer_t* const k, const size_t k_offset,
+    mtl_buffer_t* const v, const size_t v_offset,
+    mtl_buffer_t* const o, const size_t o_offset,
+    const uint32_t R, const uint32_t C, const uint32_t Hq, const uint32_t Hk, const uint32_t D,
+    const float scale, ccv_nnc_stream_context_t* const stream_context)
+{
+  if (!context) return 0;
+  std::string err;
+  auto* const cache = get_or_create_cache(context, &err);
+  if (!cache) return 0;
+  return ccv_nnc_mfa_ane_rowwise_coreml_run_gqa_attention(
+      cache, q, q_offset, k, k_offset, v, v_offset, o, o_offset, R, C, Hq, Hk, D, scale, stream_context);
 }
 
 int ccv_nnc_mfa_ane_rowwise_preblit_matches(
