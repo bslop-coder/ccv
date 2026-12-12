@@ -1042,45 +1042,6 @@ static std::unique_ptr<CompiledProgram> compile_program(
 
 } // namespace
 
-struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
-  mtl_device_t* device = nullptr;
-  ProgramCache program_cache;
-  SharedScratch scratch;
-  FastFence fast_fence;
-  SurfaceCache activation_surface_cache;
-  SurfaceCache weight_surface_cache;
-  CachedSurface* preblit_surface = nullptr;
-  SurfaceCache output_surface_cache;
-  int active_weight_slot = 0;
-  std::mutex preblit_mutex;
-  std::condition_variable preblit_cv;
-  dispatch_queue_t preblit_cpu_queue = nullptr;
-  id<MTLCommandQueue> preblit_mtl_queue = nil;
-  bool preblit_inflight = false;
-  bool preblit_ready = false;
-  int preblit_fd = -1;
-  off_t preblit_file_offset = 0;
-  uint32_t preblit_N = 0;
-  uint32_t preblit_K = 0;
-  int preblit_slot = 1;
-  std::atomic<uint64_t> pb_wait_ns{0}, pb_map_ns{0}, pb_surf_ns{0}, pb_blit_ns{0};
-  size_t preblit_scale_offset = 0;
-  size_t preblit_scale_bytes = 0;
-  int active_scale_slot = 0;
-  int prev_scale_slot = 2;
-  int preblit_scale_slot = 1;
-  id<MTLBuffer> weight_scales_buffers[3] = { nil, nil, nil };
-  size_t weight_scales_caps[3] = { 0, 0, 0 };
-  std::atomic<uint64_t> ane_attn_ns{0};
-  AttnState attn;
-};
-
-struct ccv_nnc_mfa_ane_rowwise_coreml_program_s {
-  CompiledProgram* program;
-};
-
-extern "C" void ccv_nnc_mfa_log_message(const char* message);
-
 struct AttnState {
   uint32_t R = 0, Hq = 0, Hk = 0, D = 0, groups = 0;
   id<MTLComputePipelineState> pack_q = nil;
@@ -1171,6 +1132,45 @@ static NSString* attn_pack_metal_source(void)
          @"  for (uint i = 0; i < 4; ++i) dst[db + i] = src[sb + i];\n"
          @"}\n";
 }
+
+struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
+  mtl_device_t* device = nullptr;
+  ProgramCache program_cache;
+  SharedScratch scratch;
+  FastFence fast_fence;
+  SurfaceCache activation_surface_cache;
+  SurfaceCache weight_surface_cache;
+  CachedSurface* preblit_surface = nullptr;
+  SurfaceCache output_surface_cache;
+  int active_weight_slot = 0;
+  std::mutex preblit_mutex;
+  std::condition_variable preblit_cv;
+  dispatch_queue_t preblit_cpu_queue = nullptr;
+  id<MTLCommandQueue> preblit_mtl_queue = nil;
+  bool preblit_inflight = false;
+  bool preblit_ready = false;
+  int preblit_fd = -1;
+  off_t preblit_file_offset = 0;
+  uint32_t preblit_N = 0;
+  uint32_t preblit_K = 0;
+  int preblit_slot = 1;
+  std::atomic<uint64_t> pb_wait_ns{0}, pb_map_ns{0}, pb_surf_ns{0}, pb_blit_ns{0};
+  size_t preblit_scale_offset = 0;
+  size_t preblit_scale_bytes = 0;
+  int active_scale_slot = 0;
+  int prev_scale_slot = 2;
+  int preblit_scale_slot = 1;
+  id<MTLBuffer> weight_scales_buffers[3] = { nil, nil, nil };
+  size_t weight_scales_caps[3] = { 0, 0, 0 };
+  std::atomic<uint64_t> ane_attn_ns{0};
+  AttnState attn;
+};
+
+struct ccv_nnc_mfa_ane_rowwise_coreml_program_s {
+  CompiledProgram* program;
+};
+
+extern "C" void ccv_nnc_mfa_log_message(const char* message);
 
 static bool ensure_attn_state(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* const cache,
