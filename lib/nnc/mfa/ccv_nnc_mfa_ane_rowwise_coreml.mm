@@ -1172,6 +1172,13 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_program_s {
 
 extern "C" void ccv_nnc_mfa_log_message(const char* message);
 
+extern "C" void ccv_nnc_mfa_log_message(const char* message);
+static void log_attn_err(const char* tag, const std::string& msg) {
+  static std::mutex m; static bool logged = false;
+  std::lock_guard<std::mutex> lk(m);
+  if (!logged) { logged = true; std::string s = std::string("ANE-ATTN-ERR ") + tag + ": " + msg; ccv_nnc_mfa_log_message(s.c_str()); }
+}
+
 static bool ensure_attn_state(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* const cache,
     const uint32_t R, const uint32_t Hq, const uint32_t Hk, const uint32_t D)
@@ -1184,7 +1191,7 @@ static bool ensure_attn_state(
     @autoreleasepool {
       NSError* err = nil;
       id<MTLLibrary> const lib = [dev newLibraryWithSource:attn_pack_metal_source() options:nil error:&err];
-      if (!lib) return false;
+      if (!lib) { log_attn_err("metal_lib", describe_nserror(err)); return false; }
       id<MTLFunction> const fpq = [lib newFunctionWithName:@"pack_q"];
       id<MTLFunction> const fpkv = [lib newFunctionWithName:@"pack_kv"];
       id<MTLFunction> const fuo = [lib newFunctionWithName:@"unpack_o"];
@@ -1192,7 +1199,7 @@ static bool ensure_attn_state(
       if (fpkv) a.pack_kv = [dev newComputePipelineStateWithFunction:fpkv error:&err];
       if (fuo) a.unpack_o = [dev newComputePipelineStateWithFunction:fuo error:&err];
       [fpq release]; [fpkv release]; [fuo release]; [lib release];
-      if (!a.pack_q || !a.pack_kv || !a.unpack_o) return false;
+      if (!a.pack_q || !a.pack_kv || !a.unpack_o) { log_attn_err("metal_pso", describe_nserror(err)); return false; }
     }
   }
   if (a.model && a.R == R && a.Hq == Hq && a.Hk == Hk && a.D == D && a.q_buf.size() == Hk)
@@ -1257,14 +1264,14 @@ static bool ensure_attn_state(
         !write_text_file(md, [dir stringByAppendingPathComponent:@"metadata.json"], &err) ||
         !write_text_file(build_manifest_json(@"model.mil", @"weights"), [dir stringByAppendingPathComponent:@"Manifest.json"], &err) ||
         ![[NSData data] writeToFile:[dir stringByAppendingPathComponent:@"weights/weight.bin"] atomically:YES]) {
-      [fm removeItemAtPath:dir error:nil]; return false;
+      [fm removeItemAtPath:dir error:nil]; log_attn_err("write_files", err); return false;
     }
     MLModelConfiguration* const cfg = [[[MLModelConfiguration alloc] init] autorelease];
     cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
     NSError* ns_err = nil;
     MLModel* const mdl = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:dir] configuration:cfg error:&ns_err];
     [fm removeItemAtPath:dir error:nil];
-    if (!mdl) return false;
+    if (!mdl) { log_attn_err("mlmodel", describe_nserror(ns_err)); return false; }
     a.model = [mdl retain];
     a.R = R; a.Hq = Hq; a.Hk = Hk; a.D = D; a.groups = Hk;
     for (uint32_t g = 0; g < Hk; ++g) {
@@ -1280,7 +1287,7 @@ static bool ensure_attn_state(
       a.q_buf.push_back(mk_buf(qpx)); a.k_buf.push_back(mk_buf(kpx));
       a.v_buf.push_back(mk_buf(vpx)); a.o_buf.push_back(mk_buf(opx));
       if (!a.q_buf.back() || !a.k_buf.back() || !a.v_buf.back() || !a.o_buf.back()) {
-        a.reset_buffers(); return false;
+        log_attn_err("px_buf", err); a.reset_buffers(); return false;
       }
     }
   }
@@ -1842,8 +1849,9 @@ int ccv_nnc_mfa_ane_rowwise_coreml_run_gqa_attention(
   [enc dispatchThreadgroups:MTLSizeMake(R, Hk, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
   cb->finishCommand(cenc);
   char err_buf[512] = {};
-  if (!ccv_nnc_mfa_ane_rowwise_finish_command_batch_and_wait(stream_context, cb, 0, err_buf, sizeof(err_buf)))
-    return 0;
+  if (!ccv_nnc_mfa_ane_rowwise_finish_command_batch_and_wait(stream_context, cb, 0, err_buf, sizeof(err_buf))) {
+    log_attn_err("pack_wait", err_buf); return 0;
+  }
   bool eval_ok = true;
   @autoreleasepool {
     std::string err;
@@ -1866,7 +1874,7 @@ int ccv_nnc_mfa_ane_rowwise_coreml_run_gqa_attention(
       if (has_out) [opts setOutputBackings:@{@"mm": oa}];
       id<MLFeatureProvider> const out = [a.model predictionFromFeatures:prov options:opts error:&ns_err];
       [prov release];
-      if (!out) { eval_ok = false; break; }
+      if (!out) { log_attn_err("eval", describe_nserror(ns_err)); eval_ok = false; break; }
     }
     [opts release];
   }

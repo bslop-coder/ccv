@@ -444,7 +444,17 @@ static int _ccv_nnc_scaled_dot_product_attention_forw_mps(const ccv_nnc_cmd_t cm
 			params.batch_dims_mask[0] = attn_mask ? amdim[0] : batch_size;
 			params.batch_dims_mask[1] = 0;
 		}
-		if (!weights && !bias && !lse && !attn_mask && !is_varlen && !attention_sinks &&
+		if (R >= 1024 && D == 128) {
+			static int _ane_attn_diag = 0;
+			if (!_ane_attn_diag) {
+				_ane_attn_diag = 1;
+				char _amsg[256];
+				snprintf(_amsg, sizeof(_amsg), "ANE-ATTN-DIAG: w=%d b=%d lse=%d mask=%d var=%d sink=%d rel=%u sw=%d bs=%d dt=%u R=%d C=%d Hq=%d Hk=%d caus=%d",
+					weights?1:0, bias?1:0, lse?1:0, attn_mask?1:0, is_varlen?1:0, attention_sinks?1:0, relative_bias_extent, sliding_window, batch_size, mtl_data_type, R, C, Hq, Hk, cmd.info.scaled_dot_product_attention.is_causal?1:0);
+				ccv_nnc_mfa_log_message(_amsg);
+			}
+		}
+		if (!weights && !bias && !attn_mask && !is_varlen && !attention_sinks &&
 			relative_bias_extent == 0 && sliding_window == 0 && batch_size == 1 &&
 			mtl_data_type == 16 && D == 128 && R == C && R >= 1024 &&
 			Hk > 0 && Hk <= 12 && (Hq % Hk) == 0 && (Hq / Hk) <= 4 &&
