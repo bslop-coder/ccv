@@ -1043,93 +1043,40 @@ static std::unique_ptr<CompiledProgram> compile_program(
 } // namespace
 
 struct AttnState {
-  uint32_t R = 0, Hq = 0, Hk = 0, D = 0, groups = 0;
-  id<MTLComputePipelineState> pack_q = nil;
-  id<MTLComputePipelineState> pack_kv = nil;
-  id<MTLComputePipelineState> unpack_o = nil;
+  uint32_t R = 0, Hq = 0, Hk = 0, D = 0;
+  id<MTLComputePipelineState> scale_q = nil;
   MLModel* model = nil;
-  std::vector<CVPixelBufferRef> q_px, k_px, v_px, o_px;
-  std::vector<mtl_buffer_t*> q_buf, k_buf, v_buf, o_buf;
+  CVPixelBufferRef q_px = nullptr, k_px = nullptr, v_px = nullptr, o_px = nullptr;
+  mtl_buffer_t* q_buf = nullptr; mtl_buffer_t* k_buf = nullptr;
+  mtl_buffer_t* v_buf = nullptr; mtl_buffer_t* o_buf = nullptr;
 
   void reset_buffers() {
-    for (auto b : q_buf) if (b) b->release();
-    for (auto b : k_buf) if (b) b->release();
-    for (auto b : v_buf) if (b) b->release();
-    for (auto b : o_buf) if (b) b->release();
-    for (auto p : q_px) if (p) CFRelease(p);
-    for (auto p : k_px) if (p) CFRelease(p);
-    for (auto p : v_px) if (p) CFRelease(p);
-    for (auto p : o_px) if (p) CFRelease(p);
-    q_buf.clear(); k_buf.clear(); v_buf.clear(); o_buf.clear();
-    q_px.clear(); k_px.clear(); v_px.clear(); o_px.clear();
+    if (q_buf) { q_buf->release(); q_buf = nullptr; }
+    if (k_buf) { k_buf->release(); k_buf = nullptr; }
+    if (v_buf) { v_buf->release(); v_buf = nullptr; }
+    if (o_buf) { o_buf->release(); o_buf = nullptr; }
+    if (q_px) { CFRelease(q_px); q_px = nullptr; }
+    if (k_px) { CFRelease(k_px); k_px = nullptr; }
+    if (v_px) { CFRelease(v_px); v_px = nullptr; }
+    if (o_px) { CFRelease(o_px); o_px = nullptr; }
     if (model) { [model release]; model = nil; }
-    R = Hq = Hk = D = groups = 0;
+    R = Hq = Hk = D = 0;
   }
   ~AttnState() {
     reset_buffers();
-    if (pack_q) { [pack_q release]; pack_q = nil; }
-    if (pack_kv) { [pack_kv release]; pack_kv = nil; }
-    if (unpack_o) { [unpack_o release]; unpack_o = nil; }
+    if (scale_q) { [scale_q release]; scale_q = nil; }
   }
 };
 
-struct AttnPackParams {
-  uint32_t R;
-  uint32_t H;
-  uint32_t G;
-  float scale;
-};
+struct AttnPackParams { uint32_t count4; float scale; };
 
 static NSString* attn_pack_metal_source(void)
 {
   return @"#include <metal_stdlib>\n"
          @"using namespace metal;\n"
-         @"struct P { uint R; uint H; uint G; float scale; };\n"
-         @"kernel void pack_q(\n"
-         @"    device half* d0 [[buffer(0)]], device half* d1 [[buffer(1)]], device half* d2 [[buffer(2)]], device half* d3 [[buffer(3)]],\n"
-         @"    device half* d4 [[buffer(4)]], device half* d5 [[buffer(5)]], device half* d6 [[buffer(6)]], device half* d7 [[buffer(7)]],\n"
-         @"    device half* d8 [[buffer(8)]], device half* d9 [[buffer(9)]], device half* d10 [[buffer(10)]], device half* d11 [[buffer(11)]],\n"
-         @"    device const half* src [[buffer(12)]], constant P& p [[buffer(13)]],\n"
-         @"    uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-         @"  device half* dsts[12] = {d0,d1,d2,d3,d4,d5,d6,d7,d8,d9,d10,d11};\n"
-         @"  const uint r = gid.x, h = gid.y;\n"
-         @"  if (r >= p.R || h >= p.H) return;\n"
-         @"  const uint ratio = p.H / p.G;\n"
-         @"  const uint g = h / ratio, lh = h % ratio;\n"
-         @"  const ulong sb = ((ulong)r * p.H + h) * 128ul + tid * 4ul;\n"
-         @"  const ulong db = ((ulong)r * ratio + lh) * 128ul + tid * 4ul;\n"
-         @"  device half* dst = dsts[g];\n"
-         @"  for (uint i = 0; i < 4; ++i) dst[db + i] = half(float(src[sb + i]) * p.scale);\n"
-         @"}\n"
-         @"kernel void pack_kv(\n"
-         @"    device half* d0 [[buffer(0)]], device half* d1 [[buffer(1)]], device half* d2 [[buffer(2)]], device half* d3 [[buffer(3)]],\n"
-         @"    device half* d4 [[buffer(4)]], device half* d5 [[buffer(5)]], device half* d6 [[buffer(6)]], device half* d7 [[buffer(7)]],\n"
-         @"    device half* d8 [[buffer(8)]], device half* d9 [[buffer(9)]], device half* d10 [[buffer(10)]], device half* d11 [[buffer(11)]],\n"
-         @"    device const half* src [[buffer(12)]], constant P& p [[buffer(13)]],\n"
-         @"    uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-         @"  device half* dsts[12] = {d0,d1,d2,d3,d4,d5,d6,d7,d8,d9,d10,d11};\n"
-         @"  const uint r = gid.x, g = gid.y;\n"
-         @"  if (r >= p.R || g >= p.H) return;\n"
-         @"  const ulong sb = ((ulong)r * p.H + g) * 128ul + tid * 4ul;\n"
-         @"  const ulong db = (ulong)r * 128ul + tid * 4ul;\n"
-         @"  device half* dst = dsts[g];\n"
-         @"  for (uint i = 0; i < 4; ++i) dst[db + i] = src[sb + i];\n"
-         @"}\n"
-         @"kernel void unpack_o(\n"
-         @"    device const half* s0 [[buffer(0)]], device const half* s1 [[buffer(1)]], device const half* s2 [[buffer(2)]], device const half* s3 [[buffer(3)]],\n"
-         @"    device const half* s4 [[buffer(4)]], device const half* s5 [[buffer(5)]], device const half* s6 [[buffer(6)]], device const half* s7 [[buffer(7)]],\n"
-         @"    device const half* s8 [[buffer(8)]], device const half* s9 [[buffer(9)]], device const half* s10 [[buffer(10)]], device const half* s11 [[buffer(11)]],\n"
-         @"    device half* dst [[buffer(12)]], constant P& p [[buffer(13)]],\n"
-         @"    uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-         @"  device const half* srcs[12] = {s0,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11};\n"
-         @"  const uint r = gid.x, h = gid.y;\n"
-         @"  if (r >= p.R || h >= p.H) return;\n"
-         @"  const uint ratio = p.H / p.G;\n"
-         @"  const uint g = h / ratio, lh = h % ratio;\n"
-         @"  const ulong sb = ((ulong)r * ratio + lh) * 128ul + tid * 4ul;\n"
-         @"  const ulong db = ((ulong)r * p.H + h) * 128ul + tid * 4ul;\n"
-         @"  device const half* src = srcs[g];\n"
-         @"  for (uint i = 0; i < 4; ++i) dst[db + i] = src[sb + i];\n"
+         @"struct P { uint count4; float scale; };\n"
+         @"kernel void scale_q(device const half4* src [[buffer(0)]], device half4* dst [[buffer(1)]], constant P& p [[buffer(2)]], uint idx [[thread_position_in_grid]]) {\n"
+         @"  if (idx < p.count4) dst[idx] = half4(float4(src[idx]) * p.scale);\n"
          @"}\n";
 }
 
@@ -1187,58 +1134,77 @@ static bool ensure_attn_state(
     return false;
   AttnState& a = cache->attn;
   id<MTLDevice> const dev = (__bridge id<MTLDevice>)(void*)cache->device;
-  if (!a.pack_q || !a.pack_kv || !a.unpack_o) {
+  if (!a.scale_q) {
     @autoreleasepool {
       NSError* err = nil;
       id<MTLLibrary> const lib = [dev newLibraryWithSource:attn_pack_metal_source() options:nil error:&err];
       if (!lib) { log_attn_err("metal_lib", describe_nserror(err)); return false; }
-      id<MTLFunction> const fpq = [lib newFunctionWithName:@"pack_q"];
-      id<MTLFunction> const fpkv = [lib newFunctionWithName:@"pack_kv"];
-      id<MTLFunction> const fuo = [lib newFunctionWithName:@"unpack_o"];
-      if (fpq) a.pack_q = [dev newComputePipelineStateWithFunction:fpq error:&err];
-      if (fpkv) a.pack_kv = [dev newComputePipelineStateWithFunction:fpkv error:&err];
-      if (fuo) a.unpack_o = [dev newComputePipelineStateWithFunction:fuo error:&err];
-      [fpq release]; [fpkv release]; [fuo release]; [lib release];
-      if (!a.pack_q || !a.pack_kv || !a.unpack_o) { log_attn_err("metal_pso", describe_nserror(err)); return false; }
+      id<MTLFunction> const fsq = [lib newFunctionWithName:@"scale_q"];
+      if (fsq) a.scale_q = [dev newComputePipelineStateWithFunction:fsq error:&err];
+      [fsq release]; [lib release];
+      if (!a.scale_q) { log_attn_err("metal_pso", describe_nserror(err)); return false; }
     }
   }
-  if (a.model && a.R == R && a.Hq == Hq && a.Hk == Hk && a.D == D && a.q_buf.size() == Hk)
+  if (a.model && a.R == R && a.Hq == Hq && a.Hk == Hk && a.D == D && a.q_buf && a.k_buf && a.v_buf && a.o_buf)
     return true;
   a.reset_buffers();
   @autoreleasepool {
-    const uint32_t ratio = Hq / Hk;
-    const uint32_t wq = ratio * D;
+    const uint32_t ratio = Hq / Hk, wq = Hq * D, wkv = Hk * D;
     NSString* const hdr = mil_header();
     NSMutableString* const mil = [NSMutableString stringWithFormat:
-      @"%@    func main<ios19>(tensor<fp16, [1, 1, %u, %u]> q, tensor<fp16, [1, 1, %u, 128]> k, tensor<fp16, [1, 1, %u, 128]> v) {\n"
+      @"%@    func main<ios19>(tensor<fp16, [1, 1, %u, %u]> q, tensor<fp16, [1, 1, %u, %u]> k, tensor<fp16, [1, 1, %u, %u]> v) {\n"
       @"        bool fls = const()[name = string(\"fls\"), val = bool(false)];\n"
-      @"        int32 cax = const()[name = string(\"cax\"), val = int32(2)];\n"
+      @"        int32 cax1 = const()[name = string(\"cax1\"), val = int32(1)];\n"
+      @"        int32 cax2 = const()[name = string(\"cax2\"), val = int32(2)];\n"
       @"        int32 sax = const()[name = string(\"sax\"), val = int32(3)];\n"
-      @"        tensor<int32, [4]> p2c = const()[name = string(\"p2c\"), val = tensor<int32, [4]>([0,2,1,3])];\n"
-      @"        tensor<int32, [4]> pm = const()[name = string(\"pm\"), val = tensor<int32, [4]>([0,1,3,2])];\n"
-      @"        tensor<int32, [4]> sr4 = const()[name = string(\"sr4\"), val = tensor<int32, [4]>([1,%u,%u,128])];\n"
+      @"        tensor<int32, [4]> pq = const()[name = string(\"pq\"), val = tensor<int32, [4]>([0,2,1,3])];\n"
+      @"        tensor<int32, [4]> pk = const()[name = string(\"pk\"), val = tensor<int32, [4]>([0,2,3,1])];\n"
+      @"        tensor<int32, [4]> srq4 = const()[name = string(\"srq4\"), val = tensor<int32, [4]>([1,%u,%u,128])];\n"
+      @"        tensor<int32, [4]> srkv4 = const()[name = string(\"srkv4\"), val = tensor<int32, [4]>([1,%u,%u,128])];\n"
       @"        tensor<int32, [4]> sr1 = const()[name = string(\"sr1\"), val = tensor<int32, [4]>([1,1,%u,%u])];\n"
-      @"        tensor<fp16, [1,%u,%u,128]> qr = reshape(shape = sr4, x = q)[name = string(\"qr\")];\n"
-      @"        tensor<fp16, [1,%u,%u,128]> qt = transpose(perm = p2c, x = qr)[name = string(\"qt\")];\n"
-      @"        tensor<fp16, [1,1,128,%u]> kt = transpose(perm = pm, x = k)[name = string(\"kt\")];\n",
-      hdr, R, wq, R, R, R, ratio, R, wq, R, ratio, ratio, R, R];
-    NSMutableArray* const outs = [NSMutableArray array];
-    int idx = 0;
-    for (uint32_t off = 0; off < R; off += 128, ++idx) {
-      const uint32_t cur = std::min(128u, R - off);
-      [mil appendFormat:@"        tensor<int32, [4]> sz%d = const()[name = string(\"sz%d\"), val = tensor<int32, [4]>([1,%u,%u,128])];\n        tensor<int32, [4]> b%d = const()[name = string(\"b%d\"), val = tensor<int32, [4]>([0,0,%u,0])];\n", idx, idx, ratio, cur, idx, idx, off];
-      [mil appendFormat:@"        tensor<fp16, [1,%u,%u,128]> q%d = slice_by_size(x = qt, begin = b%d, size = sz%d)[name = string(\"q%d\")];\n", ratio, cur, idx, idx, idx, idx];
-      [mil appendFormat:@"        tensor<fp16, [1,%u,%u,%u]> s%d = matmul(transpose_x = fls, transpose_y = fls, x = q%d, y = kt)[name = string(\"s%d\")];\n", ratio, cur, R, idx, idx, idx];
-      [mil appendFormat:@"        tensor<fp16, [1,%u,%u,%u]> p%d = softmax(axis = sax, x = s%d)[name = string(\"p%d\")];\n", ratio, cur, R, idx, idx, idx];
-      [mil appendFormat:@"        tensor<fp16, [1,%u,%u,128]> o%d = matmul(transpose_x = fls, transpose_y = fls, x = p%d, y = v)[name = string(\"o%d\")];\n", ratio, cur, idx, idx, idx];
-      [outs addObject:[NSString stringWithFormat:@"o%d", idx]];
+      @"        tensor<int32, [4]> szf = const()[name = string(\"szf\"), val = tensor<int32, [4]>([1,%u,128,128])];\n"
+      @"        tensor<int32, [4]> kzs = const()[name = string(\"kzs\"), val = tensor<int32, [4]>([1,1,128,%u])];\n"
+      @"        tensor<int32, [4]> vzs = const()[name = string(\"vzs\"), val = tensor<int32, [4]>([1,1,%u,128])];\n"
+      @"        tensor<fp16, [1,%u,%u,128]> qr = reshape(shape = srq4, x = q)[name = string(\"qr\")];\n"
+      @"        tensor<fp16, [1,%u,%u,128]> qt = transpose(perm = pq, x = qr)[name = string(\"qt\")];\n"
+      @"        tensor<fp16, [1,%u,%u,128]> kr = reshape(shape = srkv4, x = k)[name = string(\"kr\")];\n"
+      @"        tensor<fp16, [1,%u,128,%u]> kt = transpose(perm = pk, x = kr)[name = string(\"kt\")];\n"
+      @"        tensor<fp16, [1,%u,%u,128]> vr = reshape(shape = srkv4, x = v)[name = string(\"vr\")];\n"
+      @"        tensor<fp16, [1,%u,%u,128]> vt = transpose(perm = pq, x = vr)[name = string(\"vt\")];\n",
+      hdr, R, wq, R, wkv, R, wkv, R, Hq, R, Hk, R, wq, ratio, R, R, R, Hq, Hq, R, R, Hk, Hk, R, R, Hk, Hk, R];
+    NSMutableArray* const g_outs = [NSMutableArray array];
+    uint32_t total_slices = 0;
+    for (uint32_t g = 0; g < Hk; ++g) {
+      NSString* kg = @"kt"; NSString* vg = @"vt";
+      if (Hk > 1) {
+        kg = [NSString stringWithFormat:@"kg%u", g]; vg = [NSString stringWithFormat:@"vg%u", g];
+        [mil appendFormat:@"        tensor<int32, [4]> kb%u = const()[name = string(\"kb%u\"), val = tensor<int32, [4]>([0,%u,0,0])];\n        tensor<fp16, [1,1,128,%u]> %@ = slice_by_size(x = kt, begin = kb%u, size = kzs)[name = string(\"%@\")];\n        tensor<fp16, [1,1,%u,128]> %@ = slice_by_size(x = vt, begin = kb%u, size = vzs)[name = string(\"%@\")];\n", g, g, g, R, kg, g, kg, R, vg, g, vg];
+      }
+      NSMutableArray* const outs = [NSMutableArray array];
+      int idx = 0;
+      for (uint32_t off = 0; off < R; off += 128, ++idx, ++total_slices) {
+        const uint32_t cur = std::min(128u, R - off);
+        if (g == 0 && cur < 128)
+          [mil appendFormat:@"        tensor<int32, [4]> szt = const()[name = string(\"szt\"), val = tensor<int32, [4]>([1,%u,%u,128])];\n", ratio, cur];
+        NSString* const szn = (cur == 128) ? @"szf" : @"szt";
+        [mil appendFormat:@"        tensor<int32, [4]> b_%u_%d = const()[name = string(\"b_%u_%d\"), val = tensor<int32, [4]>([0,%u,%u,0])];\n        tensor<fp16, [1,%u,%u,128]> q_%u_%d = slice_by_size(x = qt, begin = b_%u_%d, size = %@)[name = string(\"q_%u_%d\")];\n        tensor<fp16, [1,%u,%u,%u]> s_%u_%d = matmul(transpose_x = fls, transpose_y = fls, x = q_%u_%d, y = %@)[name = string(\"s_%u_%d\")];\n        tensor<fp16, [1,%u,%u,%u]> p_%u_%d = softmax(axis = sax, x = s_%u_%d)[name = string(\"p_%u_%d\")];\n        tensor<fp16, [1,%u,%u,128]> o_%u_%d = matmul(transpose_x = fls, transpose_y = fls, x = p_%u_%d, y = %@)[name = string(\"o_%u_%d\")];\n", g, idx, g, idx, g * ratio, off, ratio, cur, g, idx, g, idx, szn, g, idx, ratio, cur, R, g, idx, g, idx, kg, g, idx, ratio, cur, R, g, idx, g, idx, g, idx, ratio, cur, g, idx, g, idx, vg, g, idx];
+        [outs addObject:[NSString stringWithFormat:@"o_%u_%d", g, idx]];
+      }
+      NSString* const ogn = [NSString stringWithFormat:@"og%u", g];
+      [mil appendFormat:@"        tensor<fp16, [1,%u,%u,128]> %@ = concat(axis = cax2, interleave = fls, values = (%@))[name = string(\"%@\")];\n", ratio, R, ogn, [outs componentsJoinedByString:@", "], ogn];
+      [g_outs addObject:ogn];
     }
-    [mil appendFormat:@"        tensor<fp16, [1,%u,%u,128]> oc = concat(axis = cax, interleave = fls, values = (%@))[name = string(\"oc\")];\n        tensor<fp16, [1,%u,%u,128]> ot = transpose(perm = p2c, x = oc)[name = string(\"ot\")];\n        tensor<fp16, [1,1,%u,%u]> mm = reshape(shape = sr1, x = ot)[name = string(\"mm\")];\n    } -> (mm);\n}\n", ratio, R, [outs componentsJoinedByString:@", "], R, ratio, R, wq];
+    NSString* oc_name = g_outs[0];
+    if (Hk > 1) {
+      oc_name = @"oc";
+      [mil appendFormat:@"        tensor<fp16, [1,%u,%u,128]> oc = concat(axis = cax1, interleave = fls, values = (%@))[name = string(\"oc\")];\n", Hq, R, [g_outs componentsJoinedByString:@", "]];
+    }
+    [mil appendFormat:@"        tensor<fp16, [1,%u,%u,128]> ot = transpose(perm = pq, x = %@)[name = string(\"ot\")];\n        tensor<fp16, [1,1,%u,%u]> mm = reshape(shape = sr1, x = ot)[name = string(\"mm\")];\n    } -> (mm);\n}\n", R, Hq, oc_name, R, wq];
     NSString* const dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.mlmodelc", [[NSUUID UUID] UUIDString]]];
     NSFileManager* const fm = [NSFileManager defaultManager];
     std::string err;
     NSArray<NSNumber*>* const qshp = make_shape(1, 1, R, wq);
-    NSArray<NSNumber*>* const kvshp = make_shape(1, 1, R, 128);
+    NSArray<NSNumber*>* const kvshp = make_shape(1, 1, R, wkv);
     NSMutableData* const pl = [NSMutableData data];
     append_coremldata_feature_entry(pl, 0x0a, @"q", qshp, 0x10010);
     append_coremldata_feature_entry(pl, 0x0a, @"k", kvshp, 0x10010);
@@ -1255,7 +1221,7 @@ static bool ensure_attn_state(
     NSMutableDictionary* const root = default_metadata_root();
     root[@"inputSchema"] = @[schema_entry_for_name(@"q", "Float16", qshp), schema_entry_for_name(@"k", "Float16", kvshp), schema_entry_for_name(@"v", "Float16", kvshp)];
     root[@"outputSchema"] = @[schema_entry_for_name(@"mm", "Float16", qshp)];
-    root[@"mlProgramOperationTypeHistogram"] = @{@"Ios18.matmul":@(idx * 2), @"Ios15.softmax":@(idx)};
+    root[@"mlProgramOperationTypeHistogram"] = @{@"Ios18.matmul":@(total_slices * 2), @"Ios15.softmax":@(total_slices)};
     NSData* const jd = [NSJSONSerialization dataWithJSONObject:@[root] options:NSJSONWritingPrettyPrinted error:nil];
     NSString* const md = [[[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] autorelease];
     if (![fm createDirectoryAtPath:[dir stringByAppendingPathComponent:@"weights"] withIntermediateDirectories:YES attributes:nil error:nil] ||
@@ -1273,22 +1239,18 @@ static bool ensure_attn_state(
     [fm removeItemAtPath:dir error:nil];
     if (!mdl) { log_attn_err("mlmodel", describe_nserror(ns_err)); return false; }
     a.model = [mdl retain];
-    a.R = R; a.Hq = Hq; a.Hk = Hk; a.D = D; a.groups = Hk;
-    for (uint32_t g = 0; g < Hk; ++g) {
-      CVPixelBufferRef qpx = create_pixel_buffer_for_dimensions(wq, R, MLMultiArrayDataTypeFloat16, &err);
-      CVPixelBufferRef kpx = create_pixel_buffer_for_dimensions(128, R, MLMultiArrayDataTypeFloat16, &err);
-      CVPixelBufferRef vpx = create_pixel_buffer_for_dimensions(128, R, MLMultiArrayDataTypeFloat16, &err);
-      CVPixelBufferRef opx = create_pixel_buffer_for_dimensions(wq, R, MLMultiArrayDataTypeFloat16, &err);
-      a.q_px.push_back(qpx); a.k_px.push_back(kpx); a.v_px.push_back(vpx); a.o_px.push_back(opx);
-      auto mk_buf = [&](CVPixelBufferRef px) -> mtl_buffer_t* {
-        IOSurfaceRef sf = px ? CVPixelBufferGetIOSurface(px) : nullptr;
-        return sf ? create_surface_buffer(cache->device, sf, IOSurfaceGetAllocSize(sf)) : nullptr;
-      };
-      a.q_buf.push_back(mk_buf(qpx)); a.k_buf.push_back(mk_buf(kpx));
-      a.v_buf.push_back(mk_buf(vpx)); a.o_buf.push_back(mk_buf(opx));
-      if (!a.q_buf.back() || !a.k_buf.back() || !a.v_buf.back() || !a.o_buf.back()) {
-        log_attn_err("px_buf", err); a.reset_buffers(); return false;
-      }
+    a.R = R; a.Hq = Hq; a.Hk = Hk; a.D = D;
+    a.q_px = create_pixel_buffer_for_dimensions(wq, R, MLMultiArrayDataTypeFloat16, &err);
+    a.k_px = create_pixel_buffer_for_dimensions(wkv, R, MLMultiArrayDataTypeFloat16, &err);
+    a.v_px = create_pixel_buffer_for_dimensions(wkv, R, MLMultiArrayDataTypeFloat16, &err);
+    a.o_px = create_pixel_buffer_for_dimensions(wq, R, MLMultiArrayDataTypeFloat16, &err);
+    auto mk_buf = [&](CVPixelBufferRef px) -> mtl_buffer_t* {
+      IOSurfaceRef sf = px ? CVPixelBufferGetIOSurface(px) : nullptr;
+      return sf ? create_surface_buffer(cache->device, sf, IOSurfaceGetAllocSize(sf)) : nullptr;
+    };
+    a.q_buf = mk_buf(a.q_px); a.k_buf = mk_buf(a.k_px); a.v_buf = mk_buf(a.v_px); a.o_buf = mk_buf(a.o_px);
+    if (!a.q_buf || !a.k_buf || !a.v_buf || !a.o_buf) {
+      log_attn_err("px_buf", err); a.reset_buffers(); return false;
     }
   }
   return true;
@@ -1810,44 +1772,40 @@ int ccv_nnc_mfa_ane_rowwise_coreml_run_gqa_attention(
     float scale, ccv_nnc_stream_context_t* stream_context)
 {
   if (!cache || !q || !k || !v || !o || !stream_context || D != 128 || R != C || R < 1024 ||
-      Hk == 0 || Hk > 12 || (Hq % Hk) != 0 || (Hq / Hk) > 4)
+      Hk == 0 || Hk > 12 || (Hq % Hk) != 0 || (Hq / Hk) > 4 || ((q_offset | k_offset | v_offset | o_offset) & 3) != 0)
     return 0;
   const auto _at0 = std::chrono::steady_clock::now();
   if (!ensure_attn_state(cache, R, Hq, Hk, D))
     return 0;
   AttnState& a = cache->attn;
-  const uint32_t groups = a.groups, ratio = Hq / Hk;
+  const size_t q_bytes = (size_t)R * Hq * D * sizeof(uint16_t);
+  const size_t kv_bytes = (size_t)R * Hk * D * sizeof(uint16_t);
+  const bool unit_scale = (scale > 0.999999f && scale < 1.000001f);
   mtl_command_batch_t* const cb = ccv_nnc_stream_context_start_command_batch(stream_context);
   if (!cb) return 0;
-  auto* const cenc = cb->startCommand();
-  id<MTLComputeCommandEncoder> const enc = (__bridge id<MTLComputeCommandEncoder>)(void*)cenc;
-  [enc useResource:(__bridge id<MTLBuffer>)(void*)q usage:MTLResourceUsageRead];
-  [enc useResource:(__bridge id<MTLBuffer>)(void*)k usage:MTLResourceUsageRead];
-  [enc useResource:(__bridge id<MTLBuffer>)(void*)v usage:MTLResourceUsageRead];
-  for (uint32_t g = 0; g < groups; ++g) {
-    [enc useResource:(__bridge id<MTLBuffer>)(void*)a.q_buf[g] usage:MTLResourceUsageWrite];
-    [enc useResource:(__bridge id<MTLBuffer>)(void*)a.k_buf[g] usage:MTLResourceUsageWrite];
-    [enc useResource:(__bridge id<MTLBuffer>)(void*)a.v_buf[g] usage:MTLResourceUsageWrite];
+  if (cb->commandEncoder) { cb->commandEncoder->endEncoding(); cb->commandEncoder = nullptr; }
+  id<MTLBlitCommandEncoder> const be = [bridge_command_buffer(cb->commandBuffer) blitCommandEncoder];
+  if (!be) { ccv_nnc_stream_context_finish_command_batch(stream_context, cb); return 0; }
+  [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)k sourceOffset:k_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.k_buf destinationOffset:0 size:kv_bytes];
+  [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)v sourceOffset:v_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.v_buf destinationOffset:0 size:kv_bytes];
+  if (unit_scale)
+    [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)q sourceOffset:q_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.q_buf destinationOffset:0 size:q_bytes];
+  [be endEncoding];
+  if (!unit_scale) {
+    auto* const cenc = cb->startCommand();
+    id<MTLComputeCommandEncoder> const enc = (__bridge id<MTLComputeCommandEncoder>)(void*)cenc;
+    [enc useResource:(__bridge id<MTLBuffer>)(void*)q usage:MTLResourceUsageRead];
+    [enc useResource:(__bridge id<MTLBuffer>)(void*)a.q_buf usage:MTLResourceUsageWrite];
+    [enc setComputePipelineState:a.scale_q];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(void*)q offset:q_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(void*)a.q_buf offset:0 atIndex:1];
+    const uint32_t count4 = (uint32_t)(q_bytes >> 3);
+    AttnPackParams pq{count4, scale};
+    [enc setBytes:&pq length:sizeof(pq) atIndex:2];
+    const NSUInteger tg = std::min<NSUInteger>(256, [a.scale_q maxTotalThreadsPerThreadgroup]);
+    [enc dispatchThreads:MTLSizeMake(count4, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    cb->finishCommand(cenc);
   }
-  [enc setComputePipelineState:a.pack_q];
-  for (uint32_t i = 0; i < 12; ++i)
-    [enc setBuffer:(__bridge id<MTLBuffer>)(void*)a.q_buf[i < groups ? i : 0] offset:0 atIndex:i];
-  [enc setBuffer:(__bridge id<MTLBuffer>)(void*)q offset:q_offset atIndex:12];
-  AttnPackParams pq{R, Hq, groups, scale};
-  [enc setBytes:&pq length:sizeof(pq) atIndex:13];
-  [enc dispatchThreadgroups:MTLSizeMake(R, Hq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-  [enc setComputePipelineState:a.pack_kv];
-  for (uint32_t i = 0; i < 12; ++i)
-    [enc setBuffer:(__bridge id<MTLBuffer>)(void*)a.k_buf[i < groups ? i : 0] offset:0 atIndex:i];
-  [enc setBuffer:(__bridge id<MTLBuffer>)(void*)k offset:k_offset atIndex:12];
-  AttnPackParams pk{R, Hk, groups, 1.0f};
-  [enc setBytes:&pk length:sizeof(pk) atIndex:13];
-  [enc dispatchThreadgroups:MTLSizeMake(R, Hk, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-  for (uint32_t i = 0; i < 12; ++i)
-    [enc setBuffer:(__bridge id<MTLBuffer>)(void*)a.v_buf[i < groups ? i : 0] offset:0 atIndex:i];
-  [enc setBuffer:(__bridge id<MTLBuffer>)(void*)v offset:v_offset atIndex:12];
-  [enc dispatchThreadgroups:MTLSizeMake(R, Hk, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-  cb->finishCommand(cenc);
   char err_buf[512] = {};
   if (!ccv_nnc_mfa_ane_rowwise_finish_command_batch_and_wait(stream_context, cb, 0, err_buf, sizeof(err_buf))) {
     log_attn_err("pack_wait", err_buf); return 0;
@@ -1855,45 +1813,34 @@ int ccv_nnc_mfa_ane_rowwise_coreml_run_gqa_attention(
   bool eval_ok = true;
   @autoreleasepool {
     std::string err;
-    NSArray<NSNumber*>* const qshp = make_shape(1, 1, R, ratio * D);
-    NSArray<NSNumber*>* const kvshp = make_shape(1, 1, R, D);
-    MLPredictionOptions* const opts = [[MLPredictionOptions alloc] init];
-    const bool has_out = output_backing_key_supported();
-    for (uint32_t g = 0; g < groups; ++g) {
-      MLMultiArray* const qa = create_multiarray_with_pixel_buffer(a.q_px[g], qshp, &err);
-      MLMultiArray* const ka = create_multiarray_with_pixel_buffer(a.k_px[g], kvshp, &err);
-      MLMultiArray* const va = create_multiarray_with_pixel_buffer(a.v_px[g], kvshp, &err);
-      MLMultiArray* const oa = create_multiarray_with_pixel_buffer(a.o_px[g], qshp, &err);
-      if (!qa || !ka || !va || !oa) { eval_ok = false; break; }
+    NSArray<NSNumber*>* const qshp = make_shape(1, 1, R, Hq * D);
+    NSArray<NSNumber*>* const kvshp = make_shape(1, 1, R, Hk * D);
+    MLMultiArray* const qa = create_multiarray_with_pixel_buffer(a.q_px, qshp, &err);
+    MLMultiArray* const ka = create_multiarray_with_pixel_buffer(a.k_px, kvshp, &err);
+    MLMultiArray* const va = create_multiarray_with_pixel_buffer(a.v_px, kvshp, &err);
+    MLMultiArray* const oa = create_multiarray_with_pixel_buffer(a.o_px, qshp, &err);
+    if (!qa || !ka || !va || !oa) { eval_ok = false; }
+    if (eval_ok) {
       NSError* ns_err = nil;
       MLDictionaryFeatureProvider* const prov = [[MLDictionaryFeatureProvider alloc]
           initWithDictionary:@{@"q":[MLFeatureValue featureValueWithMultiArray:qa],
                                @"k":[MLFeatureValue featureValueWithMultiArray:ka],
                                @"v":[MLFeatureValue featureValueWithMultiArray:va]} error:&ns_err];
-      if (!prov) { eval_ok = false; break; }
-      if (has_out) [opts setOutputBackings:@{@"mm": oa}];
-      id<MLFeatureProvider> const out = [a.model predictionFromFeatures:prov options:opts error:&ns_err];
-      [prov release];
-      if (!out) { log_attn_err("eval", describe_nserror(ns_err)); eval_ok = false; break; }
+      MLPredictionOptions* const opts = [[MLPredictionOptions alloc] init];
+      if (output_backing_key_supported()) [opts setOutputBackings:@{@"mm": oa}];
+      id<MLFeatureProvider> const out = prov ? [a.model predictionFromFeatures:prov options:opts error:&ns_err] : nil;
+      [prov release]; [opts release];
+      if (!out) { log_attn_err("eval", describe_nserror(ns_err)); eval_ok = false; }
     }
-    [opts release];
   }
   if (!eval_ok) return 0;
   mtl_command_batch_t* const ucb = ccv_nnc_stream_context_start_command_batch(stream_context);
   if (!ucb) return 0;
-  auto* const uenc = ucb->startCommand();
-  id<MTLComputeCommandEncoder> const ue = (__bridge id<MTLComputeCommandEncoder>)(void*)uenc;
-  for (uint32_t g = 0; g < groups; ++g)
-    [ue useResource:(__bridge id<MTLBuffer>)(void*)a.o_buf[g] usage:MTLResourceUsageRead];
-  [ue useResource:(__bridge id<MTLBuffer>)(void*)o usage:MTLResourceUsageWrite];
-  [ue setComputePipelineState:a.unpack_o];
-  for (uint32_t i = 0; i < 12; ++i)
-    [ue setBuffer:(__bridge id<MTLBuffer>)(void*)a.o_buf[i < groups ? i : 0] offset:0 atIndex:i];
-  [ue setBuffer:(__bridge id<MTLBuffer>)(void*)o offset:o_offset atIndex:12];
-  AttnPackParams po{R, Hq, groups, 1.0f};
-  [ue setBytes:&po length:sizeof(po) atIndex:13];
-  [ue dispatchThreadgroups:MTLSizeMake(R, Hq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-  ucb->finishCommand(uenc);
+  if (ucb->commandEncoder) { ucb->commandEncoder->endEncoding(); ucb->commandEncoder = nullptr; }
+  id<MTLBlitCommandEncoder> const ube = [bridge_command_buffer(ucb->commandBuffer) blitCommandEncoder];
+  if (!ube) { ccv_nnc_stream_context_finish_command_batch(stream_context, ucb); return 0; }
+  [ube copyFromBuffer:(__bridge id<MTLBuffer>)(void*)a.o_buf sourceOffset:0 toBuffer:(__bridge id<MTLBuffer>)(void*)o destinationOffset:o_offset size:q_bytes];
+  [ube endEncoding];
   if (!ccv_nnc_mfa_ane_rowwise_finish_command_batch_async(stream_context, ucb, err_buf, sizeof(err_buf)))
     return 0;
   const auto _at1 = std::chrono::steady_clock::now();
