@@ -12,7 +12,7 @@ ANERowwiseTransformKernel::ANERowwiseTransformKernel(
   quantTileDimension = descriptor.supportsApple10 ? 64 : 32;
   quantBlockRows = descriptor.supportsApple10 ? 4 : 8;
   quantTilePad = quantTileDimension + 1;
-  outputTileDimensions = simd::ushort2 { 16, 16 };
+  outputTileDimensions = simd::ushort2 { 32, 32 };
 
   source = createSource();
   auto string = NS::String::string(source.c_str(), NS::UTF8StringEncoding);
@@ -35,7 +35,7 @@ MTL::Size ANERowwiseTransformKernel::activationQuantizeThreadgroupSize() const n
 
 MTL::Size ANERowwiseTransformKernel::outputDequantizeThreadgroupSize() const noexcept
 {
-  return MTL::Size(outputTileDimensions[0], outputTileDimensions[1], 1);
+  return MTL::Size(outputTileDimensions[0], 8, 1);
 }
 
 MTL::Size ANERowwiseTransformKernel::activationPrepareGridSize(uint32_t paddedM, uint32_t K) const noexcept
@@ -209,9 +209,12 @@ kernel void quantize_activation(
   for (uint g = 0; g < (K + features - 1) / features; ++g) {
     const uint col = g * features + local * 4;
     float4 v = 0;
-    for (uint c = 0; c < 4; ++c)
-      if (col + c < K)
-        v[c] = float(src[base + col + c]);
+    if (((SOURCE_BATCH_STRIDE | SOURCE_ROW_OFFSET | K) & 3) == 0 && col + 3 < K)
+      v = float4(*reinterpret_cast<device const vec<{{IO_TYPE}}, 4>*>(src + base + col));
+    else
+      for (uint c = 0; c < 4; ++c)
+        if (col + c < K)
+          v[c] = float(src[base + col + c]);
     if (K <= 16384)
       values[g] = v;
     const float4 a = abs(v);
@@ -235,9 +238,12 @@ kernel void quantize_activation(
     if (K <= 16384)
       v = values[g];
     else
-      for (uint c = 0; c < 4; ++c)
-        if (col + c < K)
-          v[c] = float(src[base + col + c]);
+      if (((SOURCE_BATCH_STRIDE | SOURCE_ROW_OFFSET | K) & 3) == 0 && col + 3 < K)
+        v = float4(*reinterpret_cast<device const vec<{{IO_TYPE}}, 4>*>(src + base + col));
+      else
+        for (uint c = 0; c < 4; ++c)
+          if (col + c < K)
+            v[c] = float(src[base + col + c]);
     const char4 q = char4(clamp(int4(rint(v * inv)), int4(-127), int4(127)));
     *reinterpret_cast<threadgroup char4*>(tile + row_in_tile * features + local * 4) = q;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -321,15 +327,29 @@ kernel void dequantize_output_transposed(
     ushort2 tid2 [[thread_position_in_threadgroup]],
     uint2 tgid [[threadgroup_position_in_grid]])
 {
-  const uint dst_row = tgid.y * {{OUTPUT_TILE_DIM_Y}} + tid2.y;
-  const uint dst_col = tgid.x * {{OUTPUT_TILE_DIM_X}} + tid2.x;
-  if (dst_row < TOTAL_ROWS && dst_col < N) {
-    const float value =
-        (float)src[dst_col * PADDED_ROWS + dst_row] *
-        read_activation_scale(activation_scales, activation_scale_offset(dst_row)) *
-        (float)weight_scales[dst_col] *
-        SCALE_CORRECTION;
-    dst[output_offset(dst_row, dst_col)] = ({{IO_TYPE}})value;
+  threadgroup half tile[32][33];
+  threadgroup float row_scales[32];
+  threadgroup float col_scales[32];
+  const uint row_base = tgid.y * 32;
+  const uint col_base = tgid.x * 32;
+  const uint src_row = row_base + tid2.x;
+  for (uint j = 0; j < 32; j += 8) {
+    const uint src_col = col_base + tid2.y + j;
+    tile[tid2.y + j][tid2.x] = (src_row < TOTAL_ROWS && src_col < N) ? src[src_col * PADDED_ROWS + src_row] : half(0);
+  }
+  if (tid2.y == 0 && src_row < TOTAL_ROWS)
+    row_scales[tid2.x] = read_activation_scale(activation_scales, activation_scale_offset(src_row));
+  if (tid2.y == 1 && col_base + tid2.x < N)
+    col_scales[tid2.x] = (float)weight_scales[col_base + tid2.x] * SCALE_CORRECTION;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint dst_col = col_base + tid2.x;
+  if (dst_col < N) {
+    const float cs = col_scales[tid2.x];
+    for (uint j = 0; j < 32; j += 8) {
+      const uint dst_row = row_base + tid2.y + j;
+      if (dst_row < TOTAL_ROWS)
+        dst[output_offset(dst_row, dst_col)] = ({{IO_TYPE}})((float)tile[tid2.x][tid2.y + j] * row_scales[tid2.y + j] * cs);
+    }
   }
 }
 
@@ -342,15 +362,33 @@ kernel void dequantize_output_transposed_bias(
     ushort2 tid2 [[thread_position_in_threadgroup]],
     uint2 tgid [[threadgroup_position_in_grid]])
 {
-  const uint dst_row = tgid.y * {{OUTPUT_TILE_DIM_Y}} + tid2.y;
-  const uint dst_col = tgid.x * {{OUTPUT_TILE_DIM_X}} + tid2.x;
-  if (dst_row < TOTAL_ROWS && dst_col < N) {
-    const float value =
-        (float)src[dst_col * PADDED_ROWS + dst_row] *
-        read_activation_scale(activation_scales, activation_scale_offset(dst_row)) *
-        (float)weight_scales[dst_col] *
-        SCALE_CORRECTION;
-    dst[output_offset(dst_row, dst_col)] = ({{IO_TYPE}})(value + (float)bias[dst_col]);
+  threadgroup half tile[32][33];
+  threadgroup float row_scales[32];
+  threadgroup float col_scales[32];
+  threadgroup float col_bias[32];
+  const uint row_base = tgid.y * 32;
+  const uint col_base = tgid.x * 32;
+  const uint src_row = row_base + tid2.x;
+  for (uint j = 0; j < 32; j += 8) {
+    const uint src_col = col_base + tid2.y + j;
+    tile[tid2.y + j][tid2.x] = (src_row < TOTAL_ROWS && src_col < N) ? src[src_col * PADDED_ROWS + src_row] : half(0);
+  }
+  if (tid2.y == 0 && src_row < TOTAL_ROWS)
+    row_scales[tid2.x] = read_activation_scale(activation_scales, activation_scale_offset(src_row));
+  if (tid2.y == 1 && col_base + tid2.x < N)
+    col_scales[tid2.x] = (float)weight_scales[col_base + tid2.x] * SCALE_CORRECTION;
+  if (tid2.y == 2 && col_base + tid2.x < N)
+    col_bias[tid2.x] = (float)bias[col_base + tid2.x];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint dst_col = col_base + tid2.x;
+  if (dst_col < N) {
+    const float cs = col_scales[tid2.x];
+    const float cb = col_bias[tid2.x];
+    for (uint j = 0; j < 32; j += 8) {
+      const uint dst_row = row_base + tid2.y + j;
+      if (dst_row < TOTAL_ROWS)
+        dst[output_offset(dst_row, dst_col)] = ({{IO_TYPE}})((float)tile[tid2.x][tid2.y + j] * row_scales[tid2.y + j] * cs + cb);
+    }
   }
 }
 )";
@@ -370,7 +408,10 @@ inline void hadamard256_group(device const {{IO_TYPE}}* src,
     float4 v = float4(0);
     if (group < K / 256) {
       const uint offset = row_offset + k;
-      v = float4(src[offset], src[offset + 1], src[offset + 2], src[offset + 3]);
+      if (((SOURCE_BATCH_STRIDE | SOURCE_ROW_OFFSET | K) & 3) == 0)
+        v = float4(*reinterpret_cast<device const vec<{{IO_TYPE}}, 4>*>(src + offset));
+      else
+        v = float4(src[offset], src[offset + 1], src[offset + 2], src[offset + 3]);
     }
     v = (v.x + v.y + v.z + v.w) - 2.0f * v.wzyx;
     #pragma clang loop unroll(full)
@@ -506,7 +547,7 @@ kernel void quantize_transpose_hadamard_activation(
 {
   threadgroup char tile[16][256];
   const uint row = gid.x * 16 + sgid;
-  const float maximum = maxima[row];
+  const float maximum = simd_broadcast(lane_id == 0 ? maxima[row] : 0.0f, 0);
   const float inv_scale = maximum > 0.0f ? 127.0f / maximum : 127.0f;
   float4 a, b;
   hadamard256_group(src, source_offset(min(row, TOTAL_ROWS - 1)), gid.y, lane_id, a, b);
@@ -515,11 +556,20 @@ kernel void quantize_transpose_hadamard_activation(
   *reinterpret_cast<threadgroup char4*>(tile[sgid] + lane_id * 4) = qa;
   *reinterpret_cast<threadgroup char4*>(tile[sgid] + 128 + lane_id * 4) = qb;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint index = tid; index < 1024; index += 512) {
-    const uint c = index / 4;
-    const uint r = (index % 4) * 4;
-    const char4 packed = char4(tile[r][c], tile[r + 1][c], tile[r + 2][c], tile[r + 3][c]);
-    reinterpret_cast<device char4*>(dst)[(gid.y * 256 + c) * (PADDED_ROWS / 4) + gid.x * 4 + r / 4] = packed;
+  if ((PADDED_ROWS & 7) == 0) {
+    const uint c = tid / 2;
+    const uint r = (tid % 2) * 8;
+    const uint2 packed = uint2(
+        as_type<uint>(char4(tile[r][c], tile[r + 1][c], tile[r + 2][c], tile[r + 3][c])),
+        as_type<uint>(char4(tile[r + 4][c], tile[r + 5][c], tile[r + 6][c], tile[r + 7][c])));
+    reinterpret_cast<device uint2*>(dst)[(gid.y * 256 + c) * (PADDED_ROWS / 8) + gid.x * 2 + (tid % 2)] = packed;
+  } else {
+    for (uint index = tid; index < 1024; index += 512) {
+      const uint c = index / 4;
+      const uint r = (index % 4) * 4;
+      const char4 packed = char4(tile[r][c], tile[r + 1][c], tile[r + 2][c], tile[r + 3][c]);
+      reinterpret_cast<device char4*>(dst)[(gid.y * 256 + c) * (PADDED_ROWS / 4) + gid.x * 4 + r / 4] = packed;
+    }
   }
 }
 
