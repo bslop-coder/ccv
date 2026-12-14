@@ -63,6 +63,10 @@ int ccv_nnc_mps_tensor_fast_fence_pending(const ccv_nnc_tensor_t* const tensor);
 void ccv_nnc_mps_tensor_fast_fence_clear(ccv_nnc_tensor_t* const tensor);
 void ccv_nnc_mps_tensor_fast_fence_wait(ccv_nnc_tensor_t* const tensor);
 ccv_nnc_mfa_context_t* ccv_nnc_default_mfa_context(void);
+void ccv_nnc_mps_ane_act_cache_set(const void* const buf, const size_t off, const size_t bytes, uint64_t* const gen_out);
+int ccv_nnc_mps_ane_act_cache_valid(const void* const buf, const size_t off, const size_t bytes, const uint64_t gen);
+void ccv_nnc_mps_ane_act_cache_invalidate_all(void);
+void ccv_nnc_mps_ane_act_cache_notify_write(ccv_nnc_tensor_t* const* const outputs, const int output_size);
 
 #ifdef __OBJC__
 

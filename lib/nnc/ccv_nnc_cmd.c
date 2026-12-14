@@ -899,6 +899,9 @@ int ccv_nnc_cmd_exec(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const i
 	if (cmd.cmd == CCV_NNC_CUSTOM_FORWARD || cmd.cmd == CCV_NNC_CUSTOM_BACKWARD)
 	{
 		int ret = cmd.isa->exec(cmd, hint, flags, inputs, input_size, outputs, output_size, stream_context);
+#ifdef HAVE_MPS
+		ccv_nnc_mps_ane_act_cache_notify_write(outputs, output_size);
+#endif
 		if (!stream_context)
 			ccv_nnc_stream_context_drain(stream_context);
 		return ret;
@@ -928,6 +931,9 @@ int ccv_nnc_cmd_exec(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const i
 		return CCV_NNC_EXEC_NO_KERNEL;
 	// Everything is out, call the underlying implementation.
 	int ret = api_registry.exec(cmd, hint, flags, inputs, input_size, outputs, output_size, stream_context);
+#ifdef HAVE_MPS
+	ccv_nnc_mps_ane_act_cache_notify_write(outputs, output_size);
+#endif
 	if (!stream_context)
 		ccv_nnc_stream_context_drain(stream_context);
 	return ret;

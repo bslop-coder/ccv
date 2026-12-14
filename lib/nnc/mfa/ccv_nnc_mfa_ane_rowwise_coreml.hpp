@@ -40,6 +40,12 @@ mtl_buffer_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_activation_scales_buffer(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache);
 mtl_buffer_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_weight_scales_buffer(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache);
+void ccv_nnc_mfa_ane_rowwise_coreml_begin_gemm_slots(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache, int flip_act_scale);
+void ccv_nnc_mfa_ane_rowwise_coreml_wait_active_out_slot(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache);
+void ccv_nnc_mfa_ane_rowwise_coreml_record_deq_cb(
+    ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache, mtl_command_buffer_t* cb);
 
 ccv_nnc_mfa_ane_rowwise_coreml_program_t* ccv_nnc_mfa_ane_rowwise_coreml_find_or_create_program(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,

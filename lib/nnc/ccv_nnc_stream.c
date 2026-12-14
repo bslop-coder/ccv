@@ -67,11 +67,18 @@ void* ccv_nnc_stream_context_get_workspace(ccv_nnc_stream_context_t* const strea
 #endif
 }
 
+#ifdef HAVE_MPS
+void ccv_nnc_mps_ane_act_cache_invalidate_all(void);
+#endif
+
 void ccv_nnc_stream_context_drain(ccv_nnc_stream_context_t* const stream_context)
 {
 	ccv_nnc_stream_context_commit(stream_context);
 #if defined(HAVE_CUDA) || defined(HAVE_MPS)
 	ccv_nnc_stream_compat_drain(stream_context);
+#ifdef HAVE_MPS
+	ccv_nnc_mps_ane_act_cache_invalidate_all();
+#endif
 #else
 	ccv_nnc_stream_cpu_t* stream_cpu = (ccv_nnc_stream_cpu_t*)stream_context;
 	if (!stream_cpu)
@@ -165,8 +172,12 @@ void ccv_nnc_stream_context_wait(const ccv_nnc_stream_context_t* const stream_co
 		pthread_mutex_unlock(&scheduler->mutex);
 	}
 #if defined(HAVE_CUDA) || defined(HAVE_MPS)
-	if (CCV_STREAM_GET_CONTEXT(stream_context->type) == CCV_STREAM_CONTEXT_GPU)
+	if (CCV_STREAM_GET_CONTEXT(stream_context->type) == CCV_STREAM_CONTEXT_GPU) {
 		ccv_nnc_synchronize_stream_context(stream_context);
+#ifdef HAVE_MPS
+		ccv_nnc_mps_ane_act_cache_invalidate_all();
+#endif
+	}
 #endif
 }
 

@@ -46,7 +46,7 @@ namespace {
 constexpr MTLResourceOptions kSharedResourceOptions = MTLResourceStorageModeShared;
 constexpr size_t kANEActivationSurfaceCacheLimitBytes = 512 * 1024 * 1024;
 constexpr size_t kANEWeightSurfaceCacheLimitBytes = 384 * 1024 * 1024;
-constexpr size_t kANEOutputSurfaceCacheLimitBytes = 1024 * 1024 * 1024;
+constexpr size_t kANEOutputSurfaceCacheLimitBytes = 384 * 1024 * 1024;
 constexpr size_t kANEScratchBufferAlignment = 16 * 1024;
 constexpr uint32_t kFastFenceLaneCount = 1;
 constexpr uint32_t kANEMinSplitM = 512;
@@ -285,6 +285,8 @@ struct SharedScratch {
   uint32_t weight_N = 0;
   uint32_t weight_K = 0;
   int weight_slot = -1;
+  int output_slot = -1;
+  int act_scale_slot = -1;
   size_t activation_surface_bytes = 0;
   size_t weight_surface_bytes = 0;
   size_t output_surface_bytes = 0;
@@ -339,14 +341,14 @@ static void destroy_shared_scratch(SharedScratch* const scratch)
 {
   if (!scratch)
     return;
-  if (scratch->activation_scales)
-    scratch->activation_scales->release();
   scratch->M = 0;
   scratch->N = 0;
   scratch->K = 0;
   scratch->weight_N = 0;
   scratch->weight_K = 0;
   scratch->weight_slot = -1;
+  scratch->output_slot = -1;
+  scratch->act_scale_slot = -1;
   scratch->activation_surface_bytes = 0;
   scratch->weight_surface_bytes = 0;
   scratch->output_surface_bytes = 0;
@@ -1088,7 +1090,12 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
   SurfaceCache activation_surface_cache;
   SurfaceCache weight_surface_cache;
   CachedSurface* preblit_surface = nullptr;
-  SurfaceCache output_surface_cache;
+  SurfaceCache output_surface_cache[2];
+  int active_out_slot = 0;
+  int active_act_scale_slot = 0;
+  mtl_buffer_t* activation_scales_slots[2] = { nullptr, nullptr };
+  size_t activation_scale_caps[2] = { 0, 0 };
+  id<MTLCommandBuffer> deq_cbs[2] = { nil, nil };
   int active_weight_slot = 0;
   std::mutex preblit_mutex;
   std::condition_variable preblit_cv;
@@ -1106,9 +1113,10 @@ struct ccv_nnc_mfa_ane_rowwise_coreml_cache_s {
   size_t preblit_scale_bytes = 0;
   int active_scale_slot = 0;
   int prev_scale_slot = 2;
+  int prev2_scale_slot = 3;
   int preblit_scale_slot = 1;
-  id<MTLBuffer> weight_scales_buffers[3] = { nil, nil, nil };
-  size_t weight_scales_caps[3] = { 0, 0, 0 };
+  id<MTLBuffer> weight_scales_buffers[4] = { nil, nil, nil, nil };
+  size_t weight_scales_caps[4] = { 0, 0, 0, 0 };
   std::atomic<uint64_t> ane_attn_ns{0};
   AttnState attn;
 };
@@ -1264,7 +1272,8 @@ ccv_nnc_mfa_ane_rowwise_coreml_cache_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_cre
   cache->device = device;
   cache->activation_surface_cache.limit_bytes = kANEActivationSurfaceCacheLimitBytes;
   cache->weight_surface_cache.limit_bytes = kANEWeightSurfaceCacheLimitBytes;
-  cache->output_surface_cache.limit_bytes = kANEOutputSurfaceCacheLimitBytes;
+  cache->output_surface_cache[0].limit_bytes = kANEOutputSurfaceCacheLimitBytes;
+  cache->output_surface_cache[1].limit_bytes = kANEOutputSurfaceCacheLimitBytes;
   dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
   cache->preblit_cpu_queue = dispatch_queue_create("com.ccv.ane.preblit", attr);
   cache->preblit_mtl_queue = [(__bridge id<MTLDevice>)(void*)device newCommandQueue];
@@ -1287,7 +1296,11 @@ void ccv_nnc_mfa_ane_rowwise_coreml_cache_destroy(ccv_nnc_mfa_ane_rowwise_coreml
     [cache->preblit_mtl_queue release];
     cache->preblit_mtl_queue = nil;
   }
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 2; ++i) {
+    if (cache->deq_cbs[i]) { [cache->deq_cbs[i] release]; cache->deq_cbs[i] = nil; }
+    if (cache->activation_scales_slots[i]) { cache->activation_scales_slots[i]->release(); cache->activation_scales_slots[i] = nullptr; cache->activation_scale_caps[i] = 0; }
+  }
+  for (int i = 0; i < 4; ++i) {
     if (cache->weight_scales_buffers[i]) {
       [cache->weight_scales_buffers[i] release];
       cache->weight_scales_buffers[i] = nil;
@@ -1299,7 +1312,8 @@ void ccv_nnc_mfa_ane_rowwise_coreml_cache_destroy(ccv_nnc_mfa_ane_rowwise_coreml
   destroy_fast_fence(&cache->fast_fence);
   destroy_surface_cache(&cache->activation_surface_cache);
   destroy_surface_cache(&cache->weight_surface_cache);
-  destroy_surface_cache(&cache->output_surface_cache);
+  destroy_surface_cache(&cache->output_surface_cache[0]);
+  destroy_surface_cache(&cache->output_surface_cache[1]);
   delete cache;
 }
 
@@ -1322,7 +1336,8 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
   // Reserve the widest scale type so FP16, BF16, and FP32 transforms can share the shape cache.
   const size_t activation_scale_bytes = (size_t)padded_M * sizeof(float);
   SharedScratch& scratch = cache->scratch;
-  const bool io_ok = (scratch.M == padded_M && scratch.N == N && scratch.K == K && scratch.activation_surface && scratch.output_surface && scratch.activation_surface_buffer && scratch.output_surface_buffer && scratch.activation_scales && scratch.activation_scale_capacity_bytes >= activation_scale_bytes);
+  const int os = cache->active_out_slot, as = cache->active_act_scale_slot;
+  const bool io_ok = (scratch.M == padded_M && scratch.N == N && scratch.K == K && scratch.output_slot == os && scratch.act_scale_slot == as && scratch.activation_surface && scratch.output_surface && scratch.activation_surface_buffer && scratch.output_surface_buffer && cache->activation_scales_slots[as] && cache->activation_scale_caps[as] >= activation_scale_bytes);
   const bool w_ok = (scratch.weight_N == N && scratch.weight_K == K && scratch.weight_slot == cache->active_weight_slot && scratch.weight_surface && scratch.weight_pixel_buffer && scratch.weight_surface_buffer);
   const bool scratch_shape_matches = (io_ok && w_ok);
   if (scratch_shape_matches &&
@@ -1335,7 +1350,8 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
   }
   if (!io_ok) {
     CachedSurface* const a_e = find_or_create_cached_surface(&cache->activation_surface_cache, cache->device, padded_M, K, MLMultiArrayDataTypeInt8, &error);
-    CachedSurface* const o_e = find_or_create_cached_surface(&cache->output_surface_cache, cache->device, padded_M, N, MLMultiArrayDataTypeFloat16, &error);
+    CachedSurface* const o_e = find_or_create_cached_surface(&cache->output_surface_cache[os], cache->device, padded_M, N, MLMultiArrayDataTypeFloat16, &error);
+    scratch.output_slot = os;
     scratch.activation_surface = a_e ? a_e->surface : nullptr; scratch.output_surface = o_e ? o_e->surface : nullptr;
     scratch.activation_pixel_buffer = a_e ? a_e->pixel_buffer : nullptr; scratch.output_pixel_buffer = o_e ? o_e->pixel_buffer : nullptr;
     scratch.activation_surface_buffer = a_e ? a_e->buffer : nullptr; scratch.output_surface_buffer = o_e ? o_e->buffer : nullptr;
@@ -1346,15 +1362,15 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
     scratch.weight_surface_buffer = w_e ? w_e->buffer : nullptr;
     scratch.weight_N = N; scratch.weight_K = K; scratch.weight_slot = cache->active_weight_slot;
   }
-  if (!scratch.activation_scales || scratch.activation_scale_capacity_bytes < activation_scale_bytes) {
-    if (scratch.activation_scales) {
-      scratch.activation_scales->release();
-      scratch.activation_scales = nullptr;
-    }
-    const size_t aligned_activation_scale_bytes = align_up(activation_scale_bytes, kANEScratchBufferAlignment);
-    scratch.activation_scales = cache->device->newBuffer(aligned_activation_scale_bytes, kSharedResourceOptions);
-    scratch.activation_scale_capacity_bytes = scratch.activation_scales ? aligned_activation_scale_bytes : 0;
+  if (!cache->activation_scales_slots[as] || cache->activation_scale_caps[as] < activation_scale_bytes) {
+    if (cache->activation_scales_slots[as]) { cache->activation_scales_slots[as]->release(); cache->activation_scales_slots[as] = nullptr; }
+    const size_t aligned_as = align_up(activation_scale_bytes, kANEScratchBufferAlignment);
+    cache->activation_scales_slots[as] = cache->device->newBuffer(aligned_as, kSharedResourceOptions);
+    cache->activation_scale_caps[as] = cache->activation_scales_slots[as] ? aligned_as : 0;
   }
+  scratch.activation_scales = cache->activation_scales_slots[as];
+  scratch.activation_scale_capacity_bytes = cache->activation_scale_caps[as];
+  scratch.act_scale_slot = as;
   scratch.M = padded_M;
   scratch.N = N;
   scratch.K = K;
@@ -1369,7 +1385,8 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_scratch(
       error = "failed to allocate CoreML rowwise scratch";
     destroy_surface_cache(&cache->activation_surface_cache);
     destroy_surface_cache(&cache->weight_surface_cache);
-    destroy_surface_cache(&cache->output_surface_cache);
+    destroy_surface_cache(&cache->output_surface_cache[0]);
+    destroy_surface_cache(&cache->output_surface_cache[1]);
     destroy_shared_scratch(&scratch);
     set_error(error_out, error_out_size, error);
     return 0;
@@ -1386,23 +1403,39 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_io_scratch(
   const size_t output_surface_bytes = (size_t)N * padded_M * sizeof(uint16_t);
   const size_t activation_scale_bytes = (size_t)padded_M * sizeof(float);
   SharedScratch& scratch = cache->scratch;
-  if (scratch.M == padded_M && scratch.N == N && scratch.K == K && scratch.activation_surface && scratch.output_surface && scratch.activation_surface_buffer && scratch.output_surface_buffer && scratch.activation_scales && scratch.activation_scale_capacity_bytes >= activation_scale_bytes) { set_error(error_out, error_out_size, ""); return 1; }
-  CachedSurface* const a_e = find_or_create_cached_surface(&cache->activation_surface_cache, cache->device, padded_M, K, MLMultiArrayDataTypeInt8, &error);
-  CachedSurface* const o_e = find_or_create_cached_surface(&cache->output_surface_cache, cache->device, padded_M, N, MLMultiArrayDataTypeFloat16, &error);
-  scratch.activation_surface = a_e ? a_e->surface : nullptr; scratch.output_surface = o_e ? o_e->surface : nullptr;
-  scratch.activation_pixel_buffer = a_e ? a_e->pixel_buffer : nullptr; scratch.output_pixel_buffer = o_e ? o_e->pixel_buffer : nullptr;
-  scratch.activation_surface_buffer = a_e ? a_e->buffer : nullptr; scratch.output_surface_buffer = o_e ? o_e->buffer : nullptr;
-  if (!scratch.activation_scales || scratch.activation_scale_capacity_bytes < activation_scale_bytes) {
-    if (scratch.activation_scales) { scratch.activation_scales->release(); scratch.activation_scales = nullptr; }
-    const size_t aligned = align_up(activation_scale_bytes, kANEScratchBufferAlignment);
-    scratch.activation_scales = cache->device->newBuffer(aligned, kSharedResourceOptions);
-    scratch.activation_scale_capacity_bytes = scratch.activation_scales ? aligned : 0;
+  const int os = cache->active_out_slot, as = cache->active_act_scale_slot;
+  const bool a_ok = (scratch.M == padded_M && scratch.K == K && scratch.activation_surface && scratch.activation_pixel_buffer && scratch.activation_surface_buffer);
+  const bool s_ok = (scratch.act_scale_slot == as && cache->activation_scales_slots[as] && cache->activation_scale_caps[as] >= activation_scale_bytes);
+  const bool o_ok = (scratch.output_slot == os && scratch.M == padded_M && scratch.N == N && scratch.output_surface && scratch.output_pixel_buffer && scratch.output_surface_buffer);
+  if (a_ok && s_ok && o_ok) {
+    scratch.activation_scales = cache->activation_scales_slots[as]; scratch.activation_scale_capacity_bytes = cache->activation_scale_caps[as];
+    scratch.activation_surface_bytes = activation_surface_bytes; scratch.output_surface_bytes = output_surface_bytes; scratch.activation_scale_bytes = activation_scale_bytes;
+    set_error(error_out, error_out_size, ""); return 1;
   }
+  if (!a_ok) {
+    CachedSurface* const a_e = find_or_create_cached_surface(&cache->activation_surface_cache, cache->device, padded_M, K, MLMultiArrayDataTypeInt8, &error);
+    scratch.activation_surface = a_e ? a_e->surface : nullptr; scratch.activation_pixel_buffer = a_e ? a_e->pixel_buffer : nullptr; scratch.activation_surface_buffer = a_e ? a_e->buffer : nullptr;
+  }
+  if (!o_ok) {
+    CachedSurface* const o_e = find_or_create_cached_surface(&cache->output_surface_cache[os], cache->device, padded_M, N, MLMultiArrayDataTypeFloat16, &error);
+    scratch.output_surface = o_e ? o_e->surface : nullptr; scratch.output_pixel_buffer = o_e ? o_e->pixel_buffer : nullptr; scratch.output_surface_buffer = o_e ? o_e->buffer : nullptr;
+    scratch.output_slot = os;
+  }
+  if (!s_ok) {
+    if (!cache->activation_scales_slots[as] || cache->activation_scale_caps[as] < activation_scale_bytes) {
+      if (cache->activation_scales_slots[as]) { cache->activation_scales_slots[as]->release(); cache->activation_scales_slots[as] = nullptr; }
+      const size_t aligned = align_up(activation_scale_bytes, kANEScratchBufferAlignment);
+      cache->activation_scales_slots[as] = cache->device->newBuffer(aligned, kSharedResourceOptions);
+      cache->activation_scale_caps[as] = cache->activation_scales_slots[as] ? aligned : 0;
+    }
+    scratch.act_scale_slot = as;
+  }
+  scratch.activation_scales = cache->activation_scales_slots[as]; scratch.activation_scale_capacity_bytes = cache->activation_scale_caps[as];
   scratch.M = padded_M; scratch.N = N; scratch.K = K;
   scratch.activation_surface_bytes = activation_surface_bytes; scratch.output_surface_bytes = output_surface_bytes; scratch.activation_scale_bytes = activation_scale_bytes;
   if (!scratch.activation_surface || !scratch.output_surface || !scratch.activation_surface_buffer || !scratch.output_surface_buffer || !scratch.activation_scales) {
     if (error.empty()) error = "failed to allocate CoreML rowwise io scratch";
-    destroy_surface_cache(&cache->activation_surface_cache); destroy_surface_cache(&cache->weight_surface_cache); destroy_surface_cache(&cache->output_surface_cache); destroy_shared_scratch(&scratch);
+    destroy_surface_cache(&cache->activation_surface_cache); destroy_surface_cache(&cache->weight_surface_cache); destroy_surface_cache(&cache->output_surface_cache[0]); destroy_surface_cache(&cache->output_surface_cache[1]); destroy_shared_scratch(&scratch);
     set_error(error_out, error_out_size, error); return 0;
   }
   set_error(error_out, error_out_size, ""); return 1;
@@ -1419,7 +1452,7 @@ int ccv_nnc_mfa_ane_rowwise_coreml_cache_ensure_weight_scratch(
   scratch.weight_N = N; scratch.weight_K = K; scratch.weight_slot = cache->active_weight_slot; scratch.weight_surface_bytes = (size_t)N * K * sizeof(int8_t);
   if (!scratch.weight_surface || !scratch.weight_pixel_buffer || !scratch.weight_surface_buffer) {
     if (error.empty()) error = "failed to allocate CoreML rowwise weight scratch";
-    destroy_surface_cache(&cache->activation_surface_cache); destroy_surface_cache(&cache->weight_surface_cache); destroy_surface_cache(&cache->output_surface_cache); destroy_shared_scratch(&scratch);
+    destroy_surface_cache(&cache->activation_surface_cache); destroy_surface_cache(&cache->weight_surface_cache); destroy_surface_cache(&cache->output_surface_cache[0]); destroy_surface_cache(&cache->output_surface_cache[1]); destroy_shared_scratch(&scratch);
     set_error(error_out, error_out_size, error); return 0;
   }
   set_error(error_out, error_out_size, ""); return 1;
@@ -1596,6 +1629,32 @@ mtl_buffer_t* ccv_nnc_mfa_ane_rowwise_coreml_cache_weight_scales_buffer(
   return cache ? (mtl_buffer_t*)(void*)cache->weight_scales_buffers[cache->active_scale_slot] : nullptr;
 }
 
+void ccv_nnc_mfa_ane_rowwise_coreml_begin_gemm_slots(ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache, int flip_act_scale)
+{
+  if (!cache) return;
+  cache->active_out_slot ^= 1;
+  if (flip_act_scale) cache->active_act_scale_slot ^= 1;
+}
+
+void ccv_nnc_mfa_ane_rowwise_coreml_wait_active_out_slot(ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache)
+{
+  if (!cache) return;
+  id<MTLCommandBuffer> const cb = cache->deq_cbs[cache->active_out_slot];
+  if (cb) {
+    cache->deq_cbs[cache->active_out_slot] = nil;
+    if (cb.status != MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
+    [cb release];
+  }
+}
+
+void ccv_nnc_mfa_ane_rowwise_coreml_record_deq_cb(ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache, mtl_command_buffer_t* cb_handle)
+{
+  if (!cache) { if (cb_handle) [bridge_command_buffer(cb_handle) release]; return; }
+  const int os = cache->active_out_slot;
+  if (cache->deq_cbs[os]) { [cache->deq_cbs[os] release]; cache->deq_cbs[os] = nil; }
+  cache->deq_cbs[os] = bridge_command_buffer(cb_handle);
+}
+
 int ccv_nnc_mfa_ane_rowwise_coreml_has_preblit(
     ccv_nnc_mfa_ane_rowwise_coreml_cache_t* cache,
     int fd, off_t file_offset, uint32_t N, uint32_t K, size_t scale_offset, size_t scale_bytes)
@@ -1634,6 +1693,7 @@ int ccv_nnc_mfa_ane_rowwise_coreml_consume_preblit(
   cache->preblit_ready = false;
   if (hit) {
     cache->active_weight_slot = cache->preblit_slot;
+    cache->prev2_scale_slot = cache->prev_scale_slot;
     cache->prev_scale_slot = cache->active_scale_slot;
     cache->active_scale_slot = cache->preblit_scale_slot;
     cache->scratch.weight_surface = cache->preblit_surface->surface;
@@ -1672,7 +1732,7 @@ void ccv_nnc_mfa_ane_rowwise_coreml_start_preblit(
     if (cache->preblit_inflight)
       return;
     slot = cache->active_weight_slot ^ 1;
-    while (s_slot == cache->active_scale_slot || s_slot == cache->prev_scale_slot)
+    while (s_slot == cache->active_scale_slot || s_slot == cache->prev_scale_slot || s_slot == cache->prev2_scale_slot)
       ++s_slot;
     cache->preblit_inflight = true;
     cache->preblit_ready = false;

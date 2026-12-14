@@ -702,6 +702,82 @@ uint64_t ccv_nnc_mps_consume_attn_gpu_prof(void)
 	return ns;
 }
 
+static os_unfair_lock _ane_act_lock = OS_UNFAIR_LOCK_INIT;
+static const void* _ane_act_buf = NULL;
+static size_t _ane_act_off = 0;
+static size_t _ane_act_end = 0;
+static uint64_t _ane_act_gen = 0;
+static int _ane_act_active = 0;
+
+void ccv_nnc_mps_ane_act_cache_set(const void* const buf, const size_t off, const size_t bytes, uint64_t* const gen_out)
+{
+	os_unfair_lock_lock(&_ane_act_lock);
+	_ane_act_buf = buf;
+	_ane_act_off = off;
+	_ane_act_end = off + bytes;
+	const uint64_t g = ++_ane_act_gen;
+	__atomic_store_n(&_ane_act_active, buf ? 1 : 0, __ATOMIC_RELEASE);
+	os_unfair_lock_unlock(&_ane_act_lock);
+	if (gen_out) *gen_out = g;
+}
+
+int ccv_nnc_mps_ane_act_cache_valid(const void* const buf, const size_t off, const size_t bytes, const uint64_t gen)
+{
+	if (!buf || !gen || !__atomic_load_n(&_ane_act_active, __ATOMIC_ACQUIRE))
+		return 0;
+	os_unfair_lock_lock(&_ane_act_lock);
+	const int ok = (_ane_act_buf == buf && _ane_act_off == off && _ane_act_end == off + bytes && _ane_act_gen == gen) ? 1 : 0;
+	os_unfair_lock_unlock(&_ane_act_lock);
+	return ok;
+}
+
+void ccv_nnc_mps_ane_act_cache_invalidate_all(void)
+{
+	if (!__atomic_load_n(&_ane_act_active, __ATOMIC_ACQUIRE))
+		return;
+	os_unfair_lock_lock(&_ane_act_lock);
+	_ane_act_buf = NULL;
+	++_ane_act_gen;
+	__atomic_store_n(&_ane_act_active, 0, __ATOMIC_RELEASE);
+	os_unfair_lock_unlock(&_ane_act_lock);
+}
+
+void ccv_nnc_mps_ane_act_cache_notify_write(ccv_nnc_tensor_t* const* const outputs, const int output_size)
+{
+	if (!outputs || output_size <= 0 || !__atomic_load_n(&_ane_act_active, __ATOMIC_ACQUIRE))
+		return;
+	os_unfair_lock_lock(&_ane_act_lock);
+	if (_ane_act_buf) {
+		for (int i = 0; i < output_size; i++) {
+			const ccv_nnc_tensor_t* const t = outputs[i];
+			if (!t || CCV_TENSOR_GET_MEMORY(t->info.type) != CCV_TENSOR_GPU_MEMORY)
+				continue;
+			if ((const void*)t->data.u8 != _ane_act_buf)
+				continue;
+			const size_t t_off = (size_t)t->dataof;
+			size_t t_end = t_off;
+			if (CCV_IS_TENSOR_VIEW(t)) {
+				const ccv_nnc_tensor_view_t* const tv = (const ccv_nnc_tensor_view_t*)t;
+				const int nd = ccv_nnc_tensor_nd(tv->info.dim);
+				size_t max_off = 0;
+				for (int d = 0; d < nd; d++)
+					if (tv->info.dim[d] > 1)
+						max_off += (size_t)(tv->info.dim[d] - 1) * (size_t)tv->stride[d];
+				t_end = t_off + (max_off + 1) * CCV_GET_DATA_TYPE_SIZE(tv->info.datatype);
+			} else {
+				t_end = t_off + ccv_nnc_tensor_data_size(t->info);
+			}
+			if (t_off < _ane_act_end && t_end > _ane_act_off) {
+				_ane_act_buf = NULL;
+				++_ane_act_gen;
+				__atomic_store_n(&_ane_act_active, 0, __ATOMIC_RELEASE);
+				break;
+			}
+		}
+	}
+	os_unfair_lock_unlock(&_ane_act_lock);
+}
+
 void ccv_nnc_mps_begin_attn_prof(ccv_nnc_stream_context_t* const stream_context)
 {
 	ccv_nnc_stream_compat_commit(stream_context);
