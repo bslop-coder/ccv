@@ -1846,20 +1846,20 @@ int ccv_nnc_mfa_ane_rowwise_coreml_run_gqa_attention(
   if (cb->commandEncoder) { cb->commandEncoder->endEncoding(); cb->commandEncoder = nullptr; }
   id<MTLBlitCommandEncoder> const be = [bridge_command_buffer(cb->commandBuffer) blitCommandEncoder];
   if (!be) { ccv_nnc_stream_context_finish_command_batch(stream_context, cb); return 0; }
-  [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)k sourceOffset:k_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.k_buf destinationOffset:0 size:kv_bytes];
+  [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)q sourceOffset:q_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.q_buf destinationOffset:0 size:q_bytes];
   [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)v sourceOffset:v_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.v_buf destinationOffset:0 size:kv_bytes];
   if (unit_scale)
-    [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)q sourceOffset:q_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.q_buf destinationOffset:0 size:q_bytes];
+    [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)k sourceOffset:k_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.k_buf destinationOffset:0 size:kv_bytes];
   [be endEncoding];
   if (!unit_scale) {
     auto* const cenc = cb->startCommand();
     id<MTLComputeCommandEncoder> const enc = (__bridge id<MTLComputeCommandEncoder>)(void*)cenc;
-    [enc useResource:(__bridge id<MTLBuffer>)(void*)q usage:MTLResourceUsageRead];
-    [enc useResource:(__bridge id<MTLBuffer>)(void*)a.q_buf usage:MTLResourceUsageWrite];
+    [enc useResource:(__bridge id<MTLBuffer>)(void*)k usage:MTLResourceUsageRead];
+    [enc useResource:(__bridge id<MTLBuffer>)(void*)a.k_buf usage:MTLResourceUsageWrite];
     [enc setComputePipelineState:a.scale_q];
-    [enc setBuffer:(__bridge id<MTLBuffer>)(void*)q offset:q_offset atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)(void*)a.q_buf offset:0 atIndex:1];
-    const uint32_t count4 = (uint32_t)(q_bytes >> 3);
+    [enc setBuffer:(__bridge id<MTLBuffer>)(void*)k offset:k_offset atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(void*)a.k_buf offset:0 atIndex:1];
+    const uint32_t count4 = (uint32_t)(kv_bytes >> 3);
     AttnPackParams pq{count4, scale};
     [enc setBytes:&pq length:sizeof(pq) atIndex:2];
     const NSUInteger tg = std::min<NSUInteger>(256, [a.scale_q maxTotalThreadsPerThreadgroup]);
