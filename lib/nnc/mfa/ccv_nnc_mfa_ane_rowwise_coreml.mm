@@ -1841,10 +1841,13 @@ int ccv_nnc_mfa_ane_rowwise_coreml_run_gqa_attention(
   const size_t q_bytes = (size_t)R * Hq * D * sizeof(uint16_t);
   const size_t kv_bytes = (size_t)R * Hk * D * sizeof(uint16_t);
   const bool unit_scale = (scale > 0.999999f && scale < 1.000001f);
+  if (!unit_scale && (k_offset & 7) != 0)
+    return 0;
   mtl_command_batch_t* const cb = ccv_nnc_stream_context_start_command_batch(stream_context);
   if (!cb) return 0;
+  id<MTLCommandBuffer> const mtl_cb = bridge_command_buffer(cb->commandBuffer);
   if (cb->commandEncoder) { cb->commandEncoder->endEncoding(); cb->commandEncoder = nullptr; }
-  id<MTLBlitCommandEncoder> const be = [bridge_command_buffer(cb->commandBuffer) blitCommandEncoder];
+  id<MTLBlitCommandEncoder> const be = [mtl_cb blitCommandEncoder];
   if (!be) { ccv_nnc_stream_context_finish_command_batch(stream_context, cb); return 0; }
   [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)q sourceOffset:q_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.q_buf destinationOffset:0 size:q_bytes];
   [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)v sourceOffset:v_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.v_buf destinationOffset:0 size:kv_bytes];
@@ -1852,8 +1855,8 @@ int ccv_nnc_mfa_ane_rowwise_coreml_run_gqa_attention(
     [be copyFromBuffer:(__bridge id<MTLBuffer>)(void*)k sourceOffset:k_offset toBuffer:(__bridge id<MTLBuffer>)(void*)a.k_buf destinationOffset:0 size:kv_bytes];
   [be endEncoding];
   if (!unit_scale) {
-    auto* const cenc = cb->startCommand();
-    id<MTLComputeCommandEncoder> const enc = (__bridge id<MTLComputeCommandEncoder>)(void*)cenc;
+    id<MTLComputeCommandEncoder> const enc = [mtl_cb computeCommandEncoder];
+    if (!enc) { ccv_nnc_stream_context_finish_command_batch(stream_context, cb); return 0; }
     [enc useResource:(__bridge id<MTLBuffer>)(void*)k usage:MTLResourceUsageRead];
     [enc useResource:(__bridge id<MTLBuffer>)(void*)a.k_buf usage:MTLResourceUsageWrite];
     [enc setComputePipelineState:a.scale_q];
@@ -1864,7 +1867,7 @@ int ccv_nnc_mfa_ane_rowwise_coreml_run_gqa_attention(
     [enc setBytes:&pq length:sizeof(pq) atIndex:2];
     const NSUInteger tg = std::min<NSUInteger>(256, [a.scale_q maxTotalThreadsPerThreadgroup]);
     [enc dispatchThreads:MTLSizeMake(count4, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-    cb->finishCommand(cenc);
+    [enc endEncoding];
   }
   char err_buf[512] = {};
   if (!ccv_nnc_mfa_ane_rowwise_finish_command_batch_and_wait(stream_context, cb, 0, err_buf, sizeof(err_buf))) {
